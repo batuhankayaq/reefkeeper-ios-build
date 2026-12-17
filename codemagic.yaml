@@ -1,0 +1,364 @@
+# Reef Keeper - iOS derleme ayari (Codemagic). Dosya adi tam olarak codemagic.yaml olmali, deponun en ustunde durur.
+# Surum v3 (17.12.2026 21:40): gercek Unity cikti klasorune gore: calistirma izni (usymtool, il2cpp, Mach-O), bos Podfile'da pod install atlanir,
+#   Swift Package Manager paketleri (AdMob) on cozulur. v2: imza yamasi hedef bulma hatasi duzeltildi, zip yol ayiraci, ikon alfa kontrolu.
+#
+# NASIL CALISIR
+#   Unity iOS Xcode projesini Windows'ta uretir (C:\RKios), zip'ler ve Google Drive'a yukler.
+#   Bu dosya o zip'i indirir, imzalar, .ipa yapar ve App Store Connect'e (TestFlight) yukler.
+#
+# KULLANICININ CODEMAGIC'TE GIRDIGI SEYLER (bu dosyada sifre / anahtar YOK)
+#   - Developer Portal anahtari, adi: reefkeeper   (Issuer ID, Key ID, .p8 dosyasi)
+#   - Degisken grubu: rk_signing
+#       CERTIFICATE_PRIVATE_KEY = ssh-keygen ile uretilen ozel anahtar (Secure)
+#       PROJECT_ZIP_URL         = Google Drive'daki RKios.zip baglantisi (Secure)
+#
+# IKI IS AKISI
+#   signing-check : yalniz imza zincirini dener (API anahtari, sertifika, profil). Unity zip'i GEREKMEZ. ~3 dk.
+#   ios-testflight: zip'i indirir, derler, TestFlight'a yukler.
+
+workflows:
+
+  signing-check:
+    name: 1 - Imza denemesi (zip gerekmez)
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    integrations:
+      app_store_connect: reefkeeper
+    environment:
+      groups:
+        - rk_signing
+      vars:
+        BUNDLE_ID: com.agoyun.reefkeeper
+      xcode: latest
+    scripts:
+      - name: Imza dosyalarini al
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          : "${CERTIFICATE_PRIVATE_KEY:?CERTIFICATE_PRIVATE_KEY tanimli degil: Codemagic > uygulama > Environment variables, grup rk_signing}"
+          echo "macOS / Xcode:"; sw_vers -productVersion; xcodebuild -version
+          fix_key() {
+            case "$CERTIFICATE_PRIVATE_KEY" in
+              *"BEGIN OPENSSH PRIVATE KEY"*) echo "HATA: anahtar OPENSSH bicimde. ssh-keygen komutunu -m PEM ile yeniden calistir."; exit 1;;
+            esac
+            BODY=$(printf '%s' "$CERTIFICATE_PRIVATE_KEY" | sed -E 's/-----(BEGIN|END)[A-Z ]*PRIVATE KEY-----//g' | tr -d ' \r\n\t')
+            if [ "${#BODY}" -lt 1200 ]; then echo "HATA: CERTIFICATE_PRIVATE_KEY cok kisa (${#BODY} karakter): anahtarin tamami yapistirilmamis."; exit 1; fi
+            WRAPPED=$(printf '%s' "$BODY" | fold -w 64)
+            export CERTIFICATE_PRIVATE_KEY="$(printf -- '-----BEGIN RSA PRIVATE KEY-----\n%s\n-----END RSA PRIVATE KEY-----' "$WRAPPED")"
+            echo "Anahtar bicimi duzeltildi (${#BODY} karakter govde)"
+          }
+          fix_key
+          keychain initialize
+          app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_STORE --create
+          keychain add-certificates
+          echo "=== Sertifikalar (anahtarlik) ==="
+          security find-identity -v -p codesigning || true
+          echo "=== Profil ozeti ==="
+          for p in "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision; do
+            [ -f "$p" ] || continue
+            echo "--- $p"
+            security cms -D -i "$p" | plutil -p - | grep -E "\"Name\"|TeamIdentifier|application-identifier|get-task-allow|aps-environment|beta-reports|ExpirationDate|ProvisionsAllDevices|ProvisionedDevices|com.apple.developer" || true
+          done
+          echo "IMZA ZINCIRI TAMAM"
+
+  ios-testflight:
+    name: 2 - iOS TestFlight (zip'ten derle)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    integrations:
+      app_store_connect: reefkeeper
+    environment:
+      groups:
+        - rk_signing
+      vars:
+        BUNDLE_ID: com.agoyun.reefkeeper
+        TEAM_ID: KT8GH92KTU
+        XCODE_SCHEME: Unity-iPhone
+      xcode: latest
+    scripts:
+
+      - name: 1 - Ortam bilgisi
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          echo "=== macOS / Xcode ==="
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+          echo "=== Disk / bellek / cekirdek ==="
+          df -h "$CM_BUILD_DIR" | tail -n 2
+          echo "RAM bayt: $(sysctl -n hw.memsize)  cekirdek: $(sysctl -n hw.ncpu)"
+          XC_MAJOR=$(xcodebuild -version 2>/dev/null | sed -n '1p' | sed -E 's/Xcode ([0-9]+).*/\1/')
+          case "$XC_MAJOR" in ''|*[!0-9]*) XC_MAJOR=0;; esac
+          if [ "$XC_MAJOR" -lt 26 ]; then echo "UYARI: Xcode $XC_MAJOR; Apple yuklemede Xcode 26 ister, yukleme reddedilebilir"; fi
+          echo "Proje yapi numarasi: ${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-?}}"
+
+      - name: 2 - Unity iOS projesini indir ve ac
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          : "${PROJECT_ZIP_URL:?PROJECT_ZIP_URL tanimli degil: Codemagic > uygulama > Environment variables, grup rk_signing}"
+          WORK="$CM_BUILD_DIR/ios_work"
+          rm -rf "$WORK"; mkdir -p "$WORK/src"
+          ZIP="$WORK/rkios.zip"
+          valid_zip() { python3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); sys.exit(0 if len(z.namelist())>10 else 1)" "$1" 2>/dev/null; }
+          case "$PROJECT_ZIP_URL" in
+            *drive.google.com*|*docs.google.com*|*drive.usercontent.google.com*)
+              FID=$(echo "$PROJECT_ZIP_URL" | sed -nE 's#.*/d/([A-Za-z0-9_-]+).*#\1#p; s#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n 1)
+              echo "Drive dosya kimligi bulundu mu: ${FID:+evet}"
+              python3 -m pip install --quiet --upgrade gdown 2>/dev/null || python3 -m pip install --quiet --break-system-packages --upgrade gdown
+              python3 -m gdown --fuzzy "$PROJECT_ZIP_URL" -O "$ZIP" || true
+              if ! valid_zip "$ZIP" && [ -n "${FID:-}" ]; then
+                echo "gdown basarisiz; dogrudan indirme deneniyor"
+                curl -L --fail --retry 3 -o "$ZIP" "https://drive.usercontent.google.com/download?id=${FID}&export=download&confirm=t" || true
+              fi
+              ;;
+            *)
+              curl -L --fail --retry 3 -o "$ZIP" "$PROJECT_ZIP_URL"
+              ;;
+          esac
+          ls -la "$ZIP" || true
+          if ! valid_zip "$ZIP"; then
+            echo "HATA: indirilen dosya gecerli bir zip degil. Baglanti 'Anyone with the link' olmali ve dosya RKios.zip olmali."
+            head -c 600 "$ZIP" || true
+            exit 1
+          fi
+          unzip -q "$ZIP" -d "$WORK/src" || true
+          if [ -z "$(find "$WORK/src" -maxdepth 4 -name 'Unity-iPhone.xcodeproj' 2>/dev/null | head -n 1)" ]; then
+            echo "Unity-iPhone.xcodeproj bulunamadi; zip yol ayiraclari duzeltilerek yeniden aciliyor"
+            rm -rf "$WORK/src"; mkdir -p "$WORK/src"
+            python3 - "$ZIP" "$WORK/src" <<'PYZ'
+          import sys, os, zipfile
+          zf = zipfile.ZipFile(sys.argv[1]); dst = sys.argv[2]; n = 0
+          for info in zf.infolist():
+              name = info.filename.replace("\\", "/")
+              if name.startswith("/") or ".." in name.split("/"):
+                  continue
+              out = os.path.join(dst, name)
+              if name.endswith("/"):
+                  os.makedirs(out, exist_ok=True); continue
+              os.makedirs(os.path.dirname(out), exist_ok=True)
+              with zf.open(info) as src, open(out, "wb") as f:
+                  while True:
+                      b = src.read(1 << 20)
+                      if not b: break
+                      f.write(b)
+              n += 1
+          print("yeniden acilan dosya:", n)
+          PYZ
+          fi
+          rm -f "$ZIP"
+          echo "Acildi: $(find "$WORK/src" -type f | wc -l | tr -d ' ') dosya"
+
+      - name: 3 - Projeyi hazirla (izinler, surum, imza yamasi, Pods)
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          WORK="$CM_BUILD_DIR/ios_work"
+          XCODEPROJ=$(find "$WORK/src" -maxdepth 4 -name "Unity-iPhone.xcodeproj" -type d | head -n 1 || true)
+          if [ -z "$XCODEPROJ" ]; then
+            echo "HATA: Unity-iPhone.xcodeproj bulunamadi. Zip icerigi (ilk 80 satir):"
+            find "$WORK/src" -maxdepth 3 | head -n 80
+            exit 1
+          fi
+          PROJ_DIR="$(cd "$(dirname "$XCODEPROJ")" && pwd)"
+          BUILD_NO="${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-1}}"
+          echo "PROJ_DIR=$PROJ_DIR" >> "$CM_ENV"
+          echo "BUILD_NO=$BUILD_NO" >> "$CM_ENV"
+          cd "$PROJ_DIR"
+          echo "=== Proje klasoru: $PROJ_DIR ==="
+          ls -la | sed -n '1,60p' || true
+
+          echo "=== Calistirma izinleri (Windows zip'i izin bitlerini kaybeder) ==="
+          find . -type f \( -name "*.sh" -o -name "MapFileParser*" -o -name "*.command" -o -name "usymtool*" \) -print -exec chmod +x {} \;
+          chmod -R u+rwX .
+          python3 - <<'PYX'
+          import os
+          MACHO = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+          n = 0
+          for d, dirs, files in os.walk("."):
+              for f in files:
+                  p = os.path.join(d, f)
+                  try:
+                      if os.path.islink(p) or not os.path.isfile(p):
+                          continue
+                      with open(p, "rb") as fh:
+                          head = fh.read(4)
+                      if (head in MACHO or head[:2] == b"#!") and not os.access(p, os.X_OK):
+                          os.chmod(p, os.stat(p).st_mode | 0o111)
+                          n += 1
+                  except OSError:
+                      pass
+          print("calistirma izni verilen dosya (Mach-O ve betik):", n)
+          PYX
+
+          echo "=== Yapi numarasi $BUILD_NO Info.plist'e yaziliyor ==="
+          PLIST="$PROJ_DIR/Info.plist"
+          if [ ! -f "$PLIST" ]; then PLIST=$(find "$PROJ_DIR" -maxdepth 2 -name Info.plist -not -path "*/UnityFramework/*" | head -n 1 || true); fi
+          echo "Info.plist: $PLIST"
+          plutil -replace CFBundleVersion -string "$BUILD_NO" "$PLIST"
+          plutil -p "$PLIST" | grep -E "CFBundle(Short)?Version|CFBundleIdentifier|CFBundleExecutable|ITSAppUses|NSUserTracking|GADApplicationIdentifier|MinimumOSVersion|UIRequired|CFBundleIconName" || true
+
+          echo "=== Uygulama ikonu: App Store ikonunda alfa kanali olmamali ==="
+          ICONSET=$(find "$PROJ_DIR" -type d -name "AppIcon.appiconset" -not -path "*/Pods/*" 2>/dev/null | head -n 1 || true)
+          if [ -n "$ICONSET" ]; then
+            echo "Ikon seti: $ICONSET ($(ls "$ICONSET" | wc -l | tr -d ' ') dosya)"
+            for png in "$ICONSET"/*.png; do
+              [ -f "$png" ] || continue
+              HA=$(sips -g hasAlpha "$png" 2>/dev/null | awk '/hasAlpha/{print $2}' || true)
+              if [ "$HA" = "yes" ]; then
+                echo "alfa var, kaldiriliyor: $(basename "$png")"
+                if sips -s format jpeg -s formatOptions best "$png" --out "$png.jpg" >/dev/null 2>&1 && sips -s format png "$png.jpg" --out "$png" >/dev/null 2>&1; then :; else echo "UYARI: alfa kaldirilamadi: $png"; fi
+                rm -f "$png.jpg"
+              fi
+            done
+          else
+            echo "UYARI: AppIcon.appiconset bulunamadi"
+          fi
+
+          echo "=== Imza yamasi araci yaziliyor ==="
+          cat > "$WORK/patch_signing.py" <<'PY'
+          import re, sys, pathlib
+          # Framework ve resource-bundle hedeflerinin imzasini kapatir (uygulama hedefine dokunmaz).
+          # Framework, uygulamaya gomulurken uygulamanin kimligiyle yeniden imzalanir (CodeSignOnCopy).
+          WANT_TYPES = ("com.apple.product-type.framework", "com.apple.product-type.bundle")
+          NEW_SETTINGS = [("CODE_SIGNING_ALLOWED", "NO"), ("CODE_SIGNING_REQUIRED", "NO"),
+                          ("CODE_SIGN_IDENTITY", '""'), ("CODE_SIGN_STYLE", "Manual")]
+          DROP_KEYS = set(k for k, _ in NEW_SETTINGS) | {"PROVISIONING_PROFILE_SPECIFIER", "PROVISIONING_PROFILE"}
+          TARGET_RE = re.compile(r'\n\t\t([0-9A-Fa-f]{24}) /\* ([^\n]*?) \*/ = \{\n\t\t\tisa = PBXNativeTarget;\n(.*?)\n\t\t\};', re.S)
+          LIST_RE = re.compile(r'\n\t\t([0-9A-Fa-f]{24}) /\* [^\n]*? \*/ = \{\n\t\t\tisa = XCConfigurationList;\n\t\t\tbuildConfigurations = \(\n(.*?)\n\t\t\t\);', re.S)
+          CFG_HEAD = re.compile(r'^\t\t([0-9A-Fa-f]{24}) /\* .* \*/ = \{$')
+
+          def patch_file(path):
+              p = pathlib.Path(path)
+              if not p.exists():
+                  print("imza-yamasi: dosya yok:", path); return 0
+              raw = p.read_text(encoding="utf-8", errors="surrogateescape")
+              text = raw.replace("\r\n", "\n")
+              lists = {}
+              for m in LIST_RE.finditer(text):
+                  lists[m.group(1)] = re.findall(r'([0-9A-Fa-f]{24})', m.group(2))
+              wanted = {}
+              for m in TARGET_RE.finditer(text):
+                  name, body = m.group(2), m.group(3)
+                  bl = re.search(r'buildConfigurationList = ([0-9A-Fa-f]{24})', body)
+                  pt = re.search(r'productType = "?([^";\s]+)"?;', body)
+                  if bl and pt and pt.group(1) in WANT_TYPES:
+                      for cid in lists.get(bl.group(1), []):
+                          wanted[cid] = name
+              if not wanted:
+                  print("imza-yamasi: yamalanacak hedef yok:", path); return 0
+              lines = text.split("\n"); out = []; i = 0; done = []
+              while i < len(lines):
+                  ln = lines[i]; out.append(ln); i += 1
+                  m = CFG_HEAD.match(ln)
+                  if not (m and m.group(1) in wanted and i < len(lines) and lines[i] == "\t\t\tisa = XCBuildConfiguration;"):
+                      continue
+                  while i < len(lines) and lines[i] != "\t\t\tbuildSettings = {":
+                      out.append(lines[i]); i += 1
+                  if i >= len(lines):
+                      break
+                  out.append(lines[i]); i += 1
+                  for k, v in NEW_SETTINGS:
+                      out.append("\t\t\t\t%s = %s;" % (k, v))
+                  while i < len(lines) and lines[i] != "\t\t\t};":
+                      l = lines[i]
+                      base = l.strip().split(" = ")[0].strip().strip('"').split("[")[0]
+                      if base not in DROP_KEYS:
+                          out.append(l)
+                      i += 1
+                  done.append(wanted[m.group(1)])
+              p.with_suffix(p.suffix + ".orig").write_text(raw, encoding="utf-8", errors="surrogateescape")
+              p.write_text("\n".join(out), encoding="utf-8", errors="surrogateescape")
+              print("imza-yamasi: %s -> %d yapilandirma, hedefler: %s" % (path, len(done), ", ".join(sorted(set(done)))))
+              return len(done)
+
+          total = 0
+          for a in sys.argv[1:]:
+              try:
+                  total += patch_file(a)
+              except Exception as e:
+                  print("imza-yamasi UYARI:", a, repr(e))
+          print("imza-yamasi toplam:", total)
+          PY
+          echo "=== Imza yamasi: Unity-iPhone.xcodeproj ==="
+          python3 "$WORK/patch_signing.py" "$PROJ_DIR/Unity-iPhone.xcodeproj/project.pbxproj"
+
+          if [ -f Podfile ] && grep -Eq "^[[:space:]]*pod[[:space:]]+['\"]" Podfile; then
+            echo "=== Podfile'da pod var ==="
+            cat Podfile
+            pod install --repo-update
+            if [ -d Unity-iPhone.xcworkspace ]; then echo "USE_WORKSPACE=1" >> "$CM_ENV"; fi
+            echo "=== Imza yamasi: Pods ==="
+            python3 "$WORK/patch_signing.py" "$PROJ_DIR/Pods/Pods.xcodeproj/project.pbxproj"
+          else
+            echo "Podfile yok ya da icinde pod yok (paketler Swift Package Manager ile gelir): pod install atlandi, .xcodeproj ile derlenecek"
+          fi
+
+          echo "=== Ozet: surum, imza, hedef ayarlari ==="
+          grep -c "XCRemoteSwiftPackageReference" Unity-iPhone.xcodeproj/project.pbxproj || true
+          grep -hE "^[[:space:]]+(CODE_SIGN_STYLE|DEVELOPMENT_TEAM|PRODUCT_BUNDLE_IDENTIFIER|IPHONEOS_DEPLOYMENT_TARGET|CODE_SIGN_ENTITLEMENTS|MARKETING_VERSION|CURRENT_PROJECT_VERSION) = " Unity-iPhone.xcodeproj/project.pbxproj | sed -E 's/^[[:space:]]+//' | sort | uniq -c | sort -rn | head -n 40 || true
+          for e in Unity-iPhone/*.entitlements; do [ -f "$e" ] && { echo "--- $e"; cat "$e"; }; done || true
+
+      - name: 4 - Kod imzasi (sertifika + profil)
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          : "${CERTIFICATE_PRIVATE_KEY:?CERTIFICATE_PRIVATE_KEY tanimli degil: Codemagic > uygulama > Environment variables, grup rk_signing}"
+          fix_key() {
+            case "$CERTIFICATE_PRIVATE_KEY" in
+              *"BEGIN OPENSSH PRIVATE KEY"*) echo "HATA: anahtar OPENSSH bicimde. ssh-keygen komutunu -m PEM ile yeniden calistir."; exit 1;;
+            esac
+            BODY=$(printf '%s' "$CERTIFICATE_PRIVATE_KEY" | sed -E 's/-----(BEGIN|END)[A-Z ]*PRIVATE KEY-----//g' | tr -d ' \r\n\t')
+            if [ "${#BODY}" -lt 1200 ]; then echo "HATA: CERTIFICATE_PRIVATE_KEY cok kisa (${#BODY} karakter): anahtarin tamami yapistirilmamis."; exit 1; fi
+            WRAPPED=$(printf '%s' "$BODY" | fold -w 64)
+            export CERTIFICATE_PRIVATE_KEY="$(printf -- '-----BEGIN RSA PRIVATE KEY-----\n%s\n-----END RSA PRIVATE KEY-----' "$WRAPPED")"
+            echo "Anahtar bicimi duzeltildi (${#BODY} karakter govde)"
+          }
+          fix_key
+          cd "$PROJ_DIR"
+          keychain initialize
+          app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_STORE --create
+          keychain add-certificates
+          xcode-project use-profiles --project "$PROJ_DIR/Unity-iPhone.xcodeproj"
+          echo "=== Anahtarlikta imzalama kimlikleri ==="
+          security find-identity -v -p codesigning || true
+
+      - name: 5 - IPA derle (arsiv + disa aktar)
+        script: |
+          #!/usr/bin/env bash
+          set -uo pipefail
+          cd "$CM_BUILD_DIR"
+          rm -rf /tmp/xcodebuild_logs || true
+          FLAGS="-destination generic/platform=iOS DEVELOPMENT_TEAM=$TEAM_ID COMPILER_INDEX_STORE_ENABLE=NO"
+          echo "=== Swift Package Manager paketleri cozuluyor (AdMob vb.) ==="
+          xcodebuild -resolvePackageDependencies -project "$PROJ_DIR/Unity-iPhone.xcodeproj" -scheme "$XCODE_SCHEME" 2>&1 | tail -n 40 || true
+          echo "=== xcodebuild -list ==="
+          xcodebuild -list -project "$PROJ_DIR/Unity-iPhone.xcodeproj" || true
+          if [ "${USE_WORKSPACE:-0}" = "1" ]; then
+            TARGET_ARGS=(--workspace "$PROJ_DIR/Unity-iPhone.xcworkspace")
+          else
+            TARGET_ARGS=(--project "$PROJ_DIR/Unity-iPhone.xcodeproj")
+          fi
+          xcode-project build-ipa "${TARGET_ARGS[@]}" --scheme "$XCODE_SCHEME" --archive-flags="$FLAGS"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            echo "=== DERLEME HATASI (cikis kodu $RC): xcodebuild kayitlarindan hata satirlari ==="
+            for f in /tmp/xcodebuild_logs/*.log; do
+              [ -f "$f" ] || continue
+              echo "--- $f"
+              grep -nE "error:|\*\* (ARCHIVE|BUILD|EXPORT) FAILED|requires a development team|No signing certificate|No profile|Provisioning profile|is not a valid|Undefined symbols|fatal error|failed with exit code" "$f" | head -n 80
+            done
+            exit "$RC"
+          fi
+          echo "=== IPA ==="
+          ls -la build/ios/ipa || true
+
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: false
