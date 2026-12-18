@@ -1,5 +1,4 @@
 # Reef Keeper - iOS derleme ayari (Codemagic). Dosya adi tam olarak codemagic.yaml olmali, deponun en ustunde durur.
-# Surum v4 (17.12.2026 22:07): ios-testflight Xcode 26.6'ya sabitlendi (latest = Xcode 27.2'ye gecti, Unity 6.6 ile once 26.6 denenir), sure siniri 90 dk.
 # Surum v3 (17.12.2026 21:40): gercek Unity cikti klasorune gore: calistirma izni (usymtool, il2cpp, Mach-O), bos Podfile'da pod install atlanir,
 #   Swift Package Manager paketleri (AdMob) on cozulur. v2: imza yamasi hedef bulma hatasi duzeltildi, zip yol ayiraci, ikon alfa kontrolu.
 #
@@ -65,7 +64,7 @@ workflows:
   ios-testflight:
     name: 2 - iOS TestFlight (zip'ten derle)
     instance_type: mac_mini_m2
-    max_build_duration: 90
+    max_build_duration: 120
     integrations:
       app_store_connect: reefkeeper
     environment:
@@ -75,7 +74,7 @@ workflows:
         BUNDLE_ID: com.agoyun.reefkeeper
         TEAM_ID: KT8GH92KTU
         XCODE_SCHEME: Unity-iPhone
-      xcode: 26.6
+      xcode: latest
     scripts:
 
       - name: 1 - Ortam bilgisi
