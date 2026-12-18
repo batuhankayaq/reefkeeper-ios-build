@@ -1,4 +1,5 @@
 # Reef Keeper - iOS derleme ayari (Codemagic). Dosya adi tam olarak codemagic.yaml olmali, deponun en ustunde durur.
+# Surum v6c (19.12.2026 00:30): ios-adhoc duzeltmesi: indirilen provisioning profile Xcode'un YENI klasorunde (~/Library/Developer/Xcode/UserData/Provisioning Profiles) da aranir (eski MobileDevice klasoru de taranir). Ilk calistirmada 'provisioning profile bulunamadi (kod 6)' hatasi buydu. Diger is akislari DEGISMEDI.
 # Surum v6b (18.12.2026 00:37): iki yeni is akisi eklendi (ios-adhoc: TestFlight'siz iPhone linki; testflight-api: Apple API ile TestFlight tanisi). signing-check ve ios-testflight DEGISMEDI. v6b: kurulum sayfasina ve log ciktisina iPhone Developer Mode notu eklendi.
 # Surum v4 (17.12.2026 22:07): ios-testflight Xcode 26.6'ya sabitlendi (latest = Xcode 27.2'ye gecti, Unity 6.6 ile once 26.6 denenir), sure siniri 90 dk.
 # Surum v3 (17.12.2026 21:40): gercek Unity cikti klasorune gore: calistirma izni (usymtool, il2cpp, Mach-O), bos Podfile'da pod install atlanir,
@@ -508,7 +509,11 @@ workflows:
           # Cikis kodu: 0 tamam, 4 profilde hesaptaki bazi cihazlar yok, 5 profil Ad Hoc degil, 6 profil dosyasi yok
           import sys, os, glob, json, plistlib, subprocess
 
-          PDIR = os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles")
+          # Xcode 16+ profilleri UserData klasorune koyar (codemagic-cli-tools da oraya kaydeder); eski MobileDevice klasoru de taranir.
+          PDIRS = [
+              os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles"),
+              os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles"),
+          ]
 
 
           def read_profile(path):
@@ -567,9 +572,12 @@ workflows:
               enabled = set()
               if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
                   enabled = set(l.strip() for l in open(sys.argv[1]) if l.strip())
-              files = sorted(glob.glob(os.path.join(PDIR, "*.mobileprovision")), key=os.path.getmtime, reverse=True)
+              files = []
+              for d in PDIRS:
+                  files += glob.glob(os.path.join(d, "*.mobileprovision"))
+              files.sort(key=os.path.getmtime, reverse=True)
               if not files:
-                  print("HATA: indirilmis provisioning profile bulunamadi: %s" % PDIR)
+                  print("HATA: indirilmis provisioning profile bulunamadi. Bakilan klasorler: %s" % " | ".join(PDIRS))
                   return 6
               path = files[0]
               p = read_profile(path)
@@ -595,7 +603,8 @@ workflows:
                   print("HATA: bu profil Ad Hoc profili degil (cihaz listesi yok ya da development/enterprise).")
                   return 5
               if enabled:
-                  missing = sorted(enabled - set(devs))
+                  have = set(str(u).strip().upper() for u in devs)
+                  missing = sorted(u for u in set(e.upper() for e in enabled) if u not in have)
                   print("Hesapta etkin cihaz: %d  profilde olmayan: %d" % (len(enabled), len(missing)))
                   if missing:
                       for u in missing:
@@ -1245,7 +1254,7 @@ workflows:
               grep -nE "error:|\*\* (ARCHIVE|BUILD|EXPORT) FAILED|requires a development team|No signing certificate|No profile|Provisioning profile|is not a valid|Undefined symbols|fatal error|failed with exit code" "$f" | head -n 80
             done
             ARCHIVE=$(ls -d build/ios/xcarchive/*.xcarchive 2>/dev/null | head -n 1 || true)
-            PROF=$(ls -t "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision 2>/dev/null | head -n 1 || true)
+            PROF=$(ls -t "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision 2>/dev/null | head -n 1 || true)
             if [ -n "$ARCHIVE" ] && [ -n "$PROF" ]; then
               echo "=== Arsiv hazir; Ad Hoc disa aktarma elle deneniyor ==="
               if python3 "$RK_TOOLS/export_adhoc.py" "$ARCHIVE" "$PROF"; then RC=0; fi
