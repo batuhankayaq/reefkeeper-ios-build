@@ -1,4 +1,6 @@
 # Reef Keeper - iOS derleme ayari (Codemagic). Dosya adi tam olarak codemagic.yaml olmali, deponun en ustunde durur.
+# Surum v6b (18.12.2026 00:37): iki yeni is akisi eklendi (ios-adhoc: TestFlight'siz iPhone linki; testflight-api: Apple API ile TestFlight tanisi). signing-check ve ios-testflight DEGISMEDI. v6b: kurulum sayfasina ve log ciktisina iPhone Developer Mode notu eklendi.
+# Surum v4 (17.12.2026 22:07): ios-testflight Xcode 26.6'ya sabitlendi (latest = Xcode 27.2'ye gecti, Unity 6.6 ile once 26.6 denenir), sure siniri 90 dk.
 # Surum v3 (17.12.2026 21:40): gercek Unity cikti klasorune gore: calistirma izni (usymtool, il2cpp, Mach-O), bos Podfile'da pod install atlanir,
 #   Swift Package Manager paketleri (AdMob) on cozulur. v2: imza yamasi hedef bulma hatasi duzeltildi, zip yol ayiraci, ikon alfa kontrolu.
 #
@@ -11,10 +13,15 @@
 #   - Degisken grubu: rk_signing
 #       CERTIFICATE_PRIVATE_KEY = ssh-keygen ile uretilen ozel anahtar (Secure)
 #       PROJECT_ZIP_URL         = Google Drive'daki RKios.zip baglantisi (Secure)
+#       RK_GH_TOKEN             = GitHub fine-grained anahtar, yalniz reefkeeper-ios-link reposu icin: Contents + Pages = Read and write (Secure) [yalniz ios-adhoc]
 #
-# IKI IS AKISI
+# DORT IS AKISI
 #   signing-check : yalniz imza zincirini dener (API anahtari, sertifika, profil). Unity zip'i GEREKMEZ. ~3 dk.
 #   ios-testflight: zip'i indirir, derler, TestFlight'a yukler.
+#   ios-adhoc     : TestFlight'siz iPhone linki. zip'i indirir, Ad Hoc imzalar, IPA'yi GitHub Release'e koyar, kurulum sayfasini
+#                   GitHub Pages'e yazar. Onkosul: iPhone'un UDID'si Apple Developer > Devices'ta kayitli; grup rk_signing'de RK_GH_TOKEN (Secure)
+#                   var; GitHub'da public 'reefkeeper-ios-link' reposu (README'li) var. Her yeni cihaz icin: UDID'yi kaydet, bu is akisini yeniden calistir.
+#   testflight-api: Apple API ile TestFlight tanisi yapar, son build'i Beta App Review'a gondermeyi dener. zip GEREKMEZ. ~2 dk.
 
 workflows:
 
@@ -64,7 +71,7 @@ workflows:
   ios-testflight:
     name: 2 - iOS TestFlight (zip'ten derle)
     instance_type: mac_mini_m2
-    max_build_duration: 120
+    max_build_duration: 90
     integrations:
       app_store_connect: reefkeeper
     environment:
@@ -74,7 +81,7 @@ workflows:
         BUNDLE_ID: com.agoyun.reefkeeper
         TEAM_ID: KT8GH92KTU
         XCODE_SCHEME: Unity-iPhone
-      xcode: latest
+      xcode: 26.6
     scripts:
 
       - name: 1 - Ortam bilgisi
@@ -362,3 +369,1247 @@ workflows:
       app_store_connect:
         auth: integration
         submit_to_testflight: false
+
+  ios-adhoc:
+    name: 3 - iPhone linki (Ad Hoc, TestFlight gerekmez)
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    integrations:
+      app_store_connect: reefkeeper
+    environment:
+      groups:
+        - rk_signing
+      vars:
+        BUNDLE_ID: com.agoyun.reefkeeper
+        TEAM_ID: KT8GH92KTU
+        XCODE_SCHEME: Unity-iPhone
+        RK_LINK_OWNER: batuhankayaq
+        RK_LINK_REPO: reefkeeper-ios-link
+      xcode: 26.6
+    scripts:
+
+      - name: 1 - Ortam bilgisi
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          echo "=== macOS / Xcode ==="
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+          echo "=== Disk / bellek / cekirdek ==="
+          df -h "$CM_BUILD_DIR" | tail -n 2
+          echo "RAM bayt: $(sysctl -n hw.memsize)  cekirdek: $(sysctl -n hw.ncpu)"
+          XC_MAJOR=$(xcodebuild -version 2>/dev/null | sed -n '1p' | sed -E 's/Xcode ([0-9]+).*/\1/')
+          case "$XC_MAJOR" in ''|*[!0-9]*) XC_MAJOR=0;; esac
+          if [ "$XC_MAJOR" -lt 26 ]; then echo "UYARI: Xcode $XC_MAJOR; Apple yuklemede Xcode 26 ister, yukleme reddedilebilir"; fi
+          echo "Proje yapi numarasi: ${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-?}}"
+
+
+      - name: 2 - Yardimci araclar + on kontrol (GitHub deposu, Apple'da cihaz)
+        script: |
+          #!/usr/bin/env bash
+          set -uo pipefail
+          TOOLS="$CM_BUILD_DIR/rk_tools"
+          mkdir -p "$TOOLS"
+          echo "RK_TOOLS=$TOOLS" >> "$CM_ENV"
+          echo "=== Yardimci araclar yaziliyor: $TOOLS ==="
+          cat > "$TOOLS/devices_check.py" <<'RKPY'
+          #!/usr/bin/env python3
+          # Apple hesabindaki etkin iOS cihazlari okur (app-store-connect list-devices --json ciktisi).
+          # Kullanim: devices_check.py devices.json enabled_udids.txt
+          # Cikis kodu: 0 = tamam (ya da liste okunamadi: uyari), 3 = hesapta etkin iOS cihaz YOK.
+          import sys, json
+
+
+          def json_values(text):
+              dec = json.JSONDecoder()
+              out, i, n = [], 0, len(text)
+              while i < n:
+                  if text[i] in "[{":
+                      try:
+                          obj, end = dec.raw_decode(text, i)
+                          out.append(obj)
+                          i = end
+                          continue
+                      except ValueError:
+                          pass
+                  i += 1
+              return out
+
+
+          def walk(o, found):
+              if isinstance(o, dict):
+                  attrs = o.get("attributes") if isinstance(o.get("attributes"), dict) else o
+                  if attrs.get("udid"):
+                      found.append(attrs)
+                      return
+                  for v in o.values():
+                      walk(v, found)
+              elif isinstance(o, list):
+                  for v in o:
+                      walk(v, found)
+
+
+          def is_empty(v):
+              if isinstance(v, (list, dict)):
+                  if not v:
+                      return True
+                  if isinstance(v, dict):
+                      return all(is_empty(x) for x in v.values() if isinstance(x, (list, dict)))
+              return False
+
+
+          def main():
+              src = sys.argv[1]
+              dst = sys.argv[2] if len(sys.argv) > 2 else ""
+              try:
+                  text = open(src, encoding="utf-8", errors="replace").read()
+              except OSError as e:
+                  print("UYARI: cihaz listesi dosyasi okunamadi:", e)
+                  return 0
+              vals = json_values(text)
+              if not vals:
+                  print("UYARI: cihaz listesi okunamadi (bos ya da JSON degil); cihaz kontrolu atlandi")
+                  return 0
+              found = []
+              for v in vals:
+                  walk(v, found)
+              devs = []
+              for a in found:
+                  st = str(a.get("status") or "ENABLED").upper()
+                  pf = str(a.get("platform") or "IOS").upper()
+                  if st == "ENABLED" and pf in ("IOS", "UNIVERSAL"):
+                      devs.append(a)
+              print("Hesapta etkin iOS cihaz sayisi: %d" % len(devs))
+              for a in devs:
+                  u = str(a.get("udid"))
+                  print("  - %s (%s) UDID sonu ...%s" % (a.get("name") or "adsiz", a.get("deviceClass") or a.get("model") or "?", u[-4:]))
+              if dst:
+                  with open(dst, "w") as f:
+                      for a in devs:
+                          f.write(str(a.get("udid")) + "\n")
+              if not devs:
+                  if all(is_empty(v) for v in vals):
+                      print("HATA: Apple hesabinda etkin iOS cihaz yok.")
+                      return 3
+                  print("UYARI: cihaz bulunamadi ama cikti beklenen bicimde degil; cihaz kontrolu atlandi. Ciktinin basi:")
+                  print(text[:300])
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          RKPY
+          cat > "$TOOLS/profile_check.py" <<'RKPY'
+          #!/usr/bin/env python3
+          # Indirilen Ad Hoc provisioning profile'i denetler.
+          #   profile_check.py [enabled_udids.txt]          -> en yeni profili denetler
+          #   profile_check.py --find-id profiles.json UUID -> list-profiles --json ciktisindan profilin kaynak kimligini yazar
+          # Cikis kodu: 0 tamam, 4 profilde hesaptaki bazi cihazlar yok, 5 profil Ad Hoc degil, 6 profil dosyasi yok
+          import sys, os, glob, json, plistlib, subprocess
+
+          PDIR = os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles")
+
+
+          def read_profile(path):
+              raw = open(path, "rb").read()
+              i = raw.find(b"<?xml")
+              j = raw.rfind(b"</plist>")
+              if i >= 0 and j > i:
+                  return plistlib.loads(raw[i:j + 8])
+              r = subprocess.run(["security", "cms", "-D", "-i", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              return plistlib.loads(r.stdout)
+
+
+          def json_values(text):
+              dec = json.JSONDecoder()
+              out, i, n = [], 0, len(text)
+              while i < n:
+                  if text[i] in "[{":
+                      try:
+                          obj, end = dec.raw_decode(text, i)
+                          out.append(obj)
+                          i = end
+                          continue
+                      except ValueError:
+                          pass
+                  i += 1
+              return out
+
+
+          def find_id(jsonfile, uuid):
+              text = open(jsonfile, encoding="utf-8", errors="replace").read()
+
+              def walk(o):
+                  if isinstance(o, dict):
+                      at = o.get("attributes") if isinstance(o.get("attributes"), dict) else None
+                      if at is not None and str(at.get("uuid", "")).lower() == uuid.lower() and o.get("id"):
+                          print(o["id"])
+                          return True
+                      for v in o.values():
+                          if walk(v):
+                              return True
+                  elif isinstance(o, list):
+                      for v in o:
+                          if walk(v):
+                              return True
+                  return False
+
+              for v in json_values(text):
+                  if walk(v):
+                      return 0
+              return 1
+
+
+          def main():
+              if len(sys.argv) > 1 and sys.argv[1] == "--find-id":
+                  return find_id(sys.argv[2], sys.argv[3])
+              enabled = set()
+              if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
+                  enabled = set(l.strip() for l in open(sys.argv[1]) if l.strip())
+              files = sorted(glob.glob(os.path.join(PDIR, "*.mobileprovision")), key=os.path.getmtime, reverse=True)
+              if not files:
+                  print("HATA: indirilmis provisioning profile bulunamadi: %s" % PDIR)
+                  return 6
+              path = files[0]
+              p = read_profile(path)
+              ent = p.get("Entitlements") or {}
+              devs = list(p.get("ProvisionedDevices") or [])
+              appid = str(ent.get("application-identifier", "?"))
+              bundle = os.environ.get("BUNDLE_ID", "")
+              print("Profil: %s" % p.get("Name"))
+              print("  UUID: %s" % p.get("UUID"))
+              print("  Takim: %s  uygulama kimligi: %s" % ((p.get("TeamIdentifier") or ["?"])[0], appid))
+              print("  Gecerlilik sonu: %s" % p.get("ExpirationDate"))
+              print("  get-task-allow: %s (dagitim imzasinda False olmali)" % bool(ent.get("get-task-allow")))
+              print("  Profildeki cihaz sayisi: %d" % len(devs))
+              for u in devs:
+                  print("    ...%s" % str(u)[-4:])
+              state = os.environ.get("RK_TOOLS")
+              if state and os.path.isdir(state):
+                  with open(os.path.join(state, "profile_uuid.txt"), "w") as f:
+                      f.write("%s\n%s\n" % (p.get("UUID"), path))
+              if bundle and not appid.endswith("." + bundle):
+                  print("UYARI: profilin uygulama kimligi (%s) beklenen paket kimligiyle (%s) bitmiyor" % (appid, bundle))
+              if p.get("ProvisionsAllDevices") or not devs or ent.get("get-task-allow"):
+                  print("HATA: bu profil Ad Hoc profili degil (cihaz listesi yok ya da development/enterprise).")
+                  return 5
+              if enabled:
+                  missing = sorted(enabled - set(devs))
+                  print("Hesapta etkin cihaz: %d  profilde olmayan: %d" % (len(enabled), len(missing)))
+                  if missing:
+                      for u in missing:
+                          print("    eksik ...%s" % u[-4:])
+                      return 4
+              print("PROFIL TAMAM")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          RKPY
+          cat > "$TOOLS/export_adhoc.py" <<'RKPY'
+          #!/usr/bin/env python3
+          # Yedek yol: xcode-project build-ipa disa aktarmada takilirsa, hazir .xcarchive'i Ad Hoc olarak elle disa aktarir.
+          # Kullanim: export_adhoc.py ARSIV.xcarchive PROFIL.mobileprovision
+          import sys, os, glob, plistlib, subprocess
+
+          archive, profile = sys.argv[1], sys.argv[2]
+          team = os.environ.get("TEAM_ID", "")
+          bundle = os.environ.get("BUNDLE_ID", "")
+          out_dir = os.path.join(os.environ.get("CM_BUILD_DIR", "."), "build", "ios", "ipa")
+          os.makedirs(out_dir, exist_ok=True)
+
+          raw = open(profile, "rb").read()
+          i, j = raw.find(b"<?xml"), raw.rfind(b"</plist>")
+          if i >= 0 and j > i:
+              prof = plistlib.loads(raw[i:j + 8])
+          else:
+              prof = plistlib.loads(subprocess.run(["security", "cms", "-D", "-i", profile], stdout=subprocess.PIPE).stdout)
+          pname = prof.get("Name")
+          print("elle disa aktarma: arsiv=%s profil=%s" % (archive, pname))
+
+          for method in ("release-testing", "ad-hoc"):
+              opts = {
+                  "method": method,
+                  "teamID": team,
+                  "signingStyle": "manual",
+                  "signingCertificate": "Apple Distribution",
+                  "stripSwiftSymbols": True,
+                  "compileBitcode": False,
+                  "provisioningProfiles": {bundle: pname},
+              }
+              plist_path = "/tmp/ExportOptionsAdHoc.plist"
+              with open(plist_path, "wb") as f:
+                  plistlib.dump(opts, f)
+              print("=== xcodebuild -exportArchive (method=%s) ===" % method)
+              r = subprocess.run(["xcodebuild", "-exportArchive", "-archivePath", archive, "-exportPath", out_dir,
+                                  "-exportOptionsPlist", plist_path])
+              if r.returncode == 0 and glob.glob(os.path.join(out_dir, "*.ipa")):
+                  print("elle disa aktarma TAMAM (method=%s)" % method)
+                  sys.exit(0)
+          print("HATA: elle disa aktarma da basarisiz")
+          sys.exit(1)
+          RKPY
+          cat > "$TOOLS/publish_link.py" <<'RKPY'
+          #!/usr/bin/env python3
+          # Ad Hoc IPA'yi GitHub Release'e koyar; kurulum sayfasi + manifest'i GitHub Pages'e yazar.
+          #   publish_link.py --check       : yalniz GitHub erisim on kontrolu (saniyeler surer)
+          #   publish_link.py IPA_YOLU      : yayinla
+          # Anahtar RK_GH_TOKEN ortam degiskeninden okunur; hicbir yere yazdirilmaz.
+          import os, sys, re, json, time, base64, zipfile, plistlib, datetime, tempfile, subprocess, urllib.parse
+
+          TOKEN = os.environ.get("RK_GH_TOKEN", "").strip()
+          OWNER = os.environ.get("RK_LINK_OWNER", "").strip()
+          REPO = os.environ.get("RK_LINK_REPO", "").strip()
+          API = os.environ.get("RK_API_BASE", "https://api.github.com").rstrip("/")
+          UPLOADS = os.environ.get("RK_UPLOAD_BASE", "https://uploads.github.com").rstrip("/")
+          SITE = (os.environ.get("RK_SITE_BASE") or ("https://%s.github.io" % OWNER)).rstrip("/")
+          BUILD_NO = os.environ.get("BUILD_NO", "").strip() or os.environ.get("PROJECT_BUILD_NUMBER", "").strip() or "0"
+          BUNDLE_ID = os.environ.get("BUNDLE_ID", "com.agoyun.reefkeeper").strip()
+
+          INDEX_TEMPLATE = r'''<!doctype html>
+          <html lang="tr">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="robots" content="noindex,nofollow">
+          <title>@@TITLE@@ - iPhone test</title>
+          <style>
+           body{margin:0;font:17px/1.45 -apple-system,system-ui,sans-serif;background:#06202b;color:#e8f6fa;display:flex;justify-content:center}
+           main{max-width:520px;padding:28px 22px 40px}
+           h1{font-size:26px;margin:0 0 4px}
+           .sub{opacity:.75;margin:0 0 24px}
+           .btn{display:block;text-align:center;background:#19b6d2;color:#032;font-weight:700;font-size:20px;padding:16px;border-radius:14px;text-decoration:none}
+           ol{padding-left:22px;margin:24px 0 12px}
+           li{margin:8px 0}
+           .note{background:#0d3442;border-radius:12px;padding:12px 14px;font-size:15px}
+           .small{opacity:.6;font-size:13px;margin-top:22px}
+          </style>
+          </head>
+          <body>
+          <main>
+          <h1>@@TITLE@@</h1>
+          <p class="sub">iPhone test s&#252;r&#252;m&#252; &#183; s&#252;r&#252;m @@VERSION@@ &#183; yap&#305; @@BUILD@@</p>
+          <a class="btn" href="@@ITMS@@">Y&#252;kle</a>
+          <ol>
+          <li>Bu sayfay&#305; <b>Safari</b> ile a&#231;.</li>
+          <li><b>Y&#252;kle</b> d&#252;&#287;mesine dokun ve &#231;&#305;kan soruda <b>Y&#252;kle</b> de.</li>
+          <li>Ana ekranda oyun simgesi belirir; y&#252;kleme bitince a&#231;.</li>
+          <li>A&#231;&#305;l&#305;&#351;ta "Geli&#351;tirici Modu gerekli" uyar&#305;s&#305; &#231;&#305;karsa (iOS 16 ve &#252;st&#252;, yaln&#305;zca bir kez): <b>Ayarlar &#8250; Gizlilik ve G&#252;venlik &#8250; Geli&#351;tirici Modu</b> anahtar&#305;n&#305; a&#231;, telefon yeniden ba&#351;lar; a&#231;&#305;l&#305;nca <b>A&#231;</b> de, &#351;ifreni gir ve oyunu yeniden a&#231;.</li>
+          </ol>
+          <p class="note">Yaln&#305;zca cihaz&#305; &#246;nceden kaydedilmi&#351; telefonlarda &#231;al&#305;&#351;&#305;r. "Y&#252;klenemiyor" yazarsa cihaz kimli&#287;ini (UDID) geli&#351;tiriciye g&#246;nder.</p>
+          <p class="note">English: open this page in Safari, tap Install and confirm. If iOS says Developer Mode is required (iOS 16+, one time): Settings &gt; Privacy &amp; Security &gt; Developer Mode &gt; On, let the phone restart, tap Turn On, then open the app again. It works only on devices registered by the developer.</p>
+          <p class="small">Yap&#305; @@BUILD@@ &#183; @@DATE@@</p>
+          </main>
+          </body>
+          </html>'''
+
+
+          class Fail(Exception):
+              pass
+
+
+          def call(method, path, body=None, base=None, headers=None, upload=None, tries=3):
+              """GitHub API cagrisi (curl ile: macOS sistem sertifikalarini kullanir). (http_kodu, json_ya_da_metin) doner."""
+              url = (base or API) + path
+              last = "?"
+              for k in range(tries):
+                  fd, out = tempfile.mkstemp(prefix="rkgh_")
+                  os.close(fd)
+                  bodyfile = None
+                  try:
+                      cmd = ["curl", "-sS", "-g", "-o", out, "-w", "%{http_code}", "-X", method,
+                             "-H", "Authorization: Bearer " + TOKEN,
+                             "-H", "Accept: application/vnd.github+json",
+                             "-H", "X-GitHub-Api-Version: 2022-11-28",
+                             "-H", "User-Agent: reefkeeper-codemagic", "--max-time", "1500"]
+                      for a, b in (headers or {}).items():
+                          cmd += ["-H", "%s: %s" % (a, b)]
+                      if upload:
+                          cmd += ["--data-binary", "@" + upload]
+                      elif body is not None:
+                          fd2, bodyfile = tempfile.mkstemp(prefix="rkgb_")
+                          with os.fdopen(fd2, "w") as f:
+                              f.write(json.dumps(body))
+                          cmd += ["-H", "Content-Type: application/json", "--data-binary", "@" + bodyfile]
+                      cmd.append(url)
+                      r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                      if r.returncode != 0:
+                          last = "curl %d: %s" % (r.returncode, r.stderr.decode("utf-8", "replace").strip()[:200])
+                          if k < tries - 1:
+                              time.sleep(4 * (k + 1))
+                          continue
+                      code = int(r.stdout.decode().strip() or 0)
+                      raw = open(out, "rb").read()
+                      try:
+                          js = json.loads(raw.decode("utf-8")) if raw else None
+                      except ValueError:
+                          js = raw.decode("utf-8", "replace")[:300]
+                      if code in (502, 503, 504) and k < tries - 1:
+                          time.sleep(4 * (k + 1))
+                          continue
+                      return code, js
+                  finally:
+                      for pth in (out, bodyfile):
+                          if pth and os.path.exists(pth):
+                              os.unlink(pth)
+              raise Fail("ag/curl hatasi: " + last)
+
+
+          def check():
+              if not TOKEN:
+                  raise Fail("RK_GH_TOKEN tanimli degil: Codemagic > uygulama > Environment variables > grup rk_signing > RK_GH_TOKEN (Secure) ekle")
+              if not OWNER or not REPO:
+                  raise Fail("RK_LINK_OWNER / RK_LINK_REPO bos")
+              st, js = call("GET", "/repos/%s/%s" % (OWNER, REPO))
+              if st == 401:
+                  raise Fail("GitHub anahtari gecersiz ya da suresi dolmus (401). GitHub'da yeni anahtar olusturup RK_GH_TOKEN'i guncelle.")
+              if st in (403, 404):
+                  raise Fail("repo bulunamadi ya da anahtarin izni yok (HTTP %d): %s/%s. Repo adi dogru mu? Anahtar 'Only select repositories' icinde bu repoyu secmeli." % (st, OWNER, REPO))
+              if st != 200 or not isinstance(js, dict):
+                  raise Fail("GitHub beklenmeyen yanit verdi (HTTP %s): %s" % (st, str(js)[:200]))
+              if js.get("private"):
+                  raise Fail("%s/%s PRIVATE. Telefon indiremez, Pages de calismaz. GitHub > repo > Settings > Danger Zone > Change visibility > Public yap." % (OWNER, REPO))
+              perms = js.get("permissions")
+              if isinstance(perms, dict) and perms.get("push") is False:
+                  raise Fail("anahtarin bu repoya yazma izni yok. Anahtar izinleri: Contents = Read and write, Pages = Read and write olmali.")
+              branch = js.get("default_branch") or "main"
+              st, _ = call("GET", "/repos/%s/%s/branches/%s" % (OWNER, REPO, urllib.parse.quote(branch, safe="")))
+              if st == 404:
+                  raise Fail("repo bos (hic dosya yok). Repo ana sayfasinda 'Add a README file' ile bir dosya olustur (ya da repoyu README isaretli yeniden kur).")
+              print("GitHub deposu tamam: %s/%s (public, varsayilan dal %s)" % (OWNER, REPO, branch))
+              return branch
+
+
+          def extract_plist(raw):
+              i, j = raw.find(b"<?xml"), raw.rfind(b"</plist>")
+              if i >= 0 and j > i:
+                  return plistlib.loads(raw[i:j + 8])
+              r = subprocess.run(["security", "cms", "-D", "-i", "/dev/stdin"], input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              return plistlib.loads(r.stdout)
+
+
+          def read_ipa(ipa):
+              with zipfile.ZipFile(ipa) as z:
+                  names = z.namelist()
+                  info_name = None
+                  for n in names:
+                      if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n):
+                          info_name = n
+                          break
+                  if not info_name:
+                      raise Fail("IPA icinde Payload/*.app/Info.plist yok; dosya bozuk")
+                  info = plistlib.loads(z.read(info_name))
+                  pn = info_name[:-len("Info.plist")] + "embedded.mobileprovision"
+                  prov = extract_plist(z.read(pn)) if pn in names else None
+              return info, prov
+
+
+          def put_file(path, data, branch, msg):
+              url = "/repos/%s/%s/contents/%s" % (OWNER, REPO, urllib.parse.quote(path))
+              for k in range(4):
+                  st, js = call("GET", url + "?ref=" + urllib.parse.quote(branch, safe=""))
+                  sha = js.get("sha") if st == 200 and isinstance(js, dict) else None
+                  body = {"message": msg, "content": base64.b64encode(data).decode("ascii"), "branch": branch}
+                  if sha:
+                      body["sha"] = sha
+                  st, js = call("PUT", url, body)
+                  if st in (200, 201):
+                      return
+                  if st in (409, 422) and k < 3:
+                      time.sleep(3 * (k + 1))
+                      continue
+                  raise Fail("dosya yazilamadi %s (HTTP %s): %s" % (path, st, str(js)[:300]))
+
+
+          def ensure_pages(branch):
+              st, js = call("GET", "/repos/%s/%s/pages" % (OWNER, REPO))
+              if st == 200:
+                  print("GitHub Pages zaten acik")
+                  return True
+              st, js = call("POST", "/repos/%s/%s/pages" % (OWNER, REPO), {"source": {"branch": branch, "path": "/"}})
+              if st in (200, 201, 409):
+                  print("GitHub Pages acildi (kaynak: %s dali, kok klasor)" % branch)
+                  return True
+              print("UYARI: Pages API ile acilamadi (HTTP %s): %s" % (st, str(js)[:200]))
+              print("  Elle ac: GitHub > %s/%s > Settings > Pages > Source: Deploy from a branch > Branch: %s, klasor: / (root) > Save" % (OWNER, REPO, branch))
+              return False
+
+
+          def publish(ipa):
+              branch = check()
+              if not os.path.isfile(ipa):
+                  raise Fail("IPA bulunamadi: %s" % ipa)
+              info, prov = read_ipa(ipa)
+              bid = info.get("CFBundleIdentifier")
+              if bid != BUNDLE_ID:
+                  raise Fail("IPA paket kimligi beklenenle ayni degil: %s (beklenen %s)" % (bid, BUNDLE_ID))
+              if prov is None:
+                  raise Fail("IPA icinde embedded.mobileprovision yok (imzasiz IPA)")
+              devs = list(prov.get("ProvisionedDevices") or [])
+              ent = prov.get("Entitlements") or {}
+              if not devs:
+                  raise Fail("IPA Ad Hoc imzali degil (profilde cihaz listesi yok): App Store profiliyle imzalanmis, telefona kurulamaz")
+              print("IPA denetimi: paket %s, surum %s (yapi %s), profil '%s', cihaz sayisi %d, get-task-allow=%s" % (
+                  bid, info.get("CFBundleShortVersionString"), info.get("CFBundleVersion"), prov.get("Name"), len(devs), bool(ent.get("get-task-allow"))))
+              print("  profildeki cihazlar (UDID sonlari): " + ", ".join("..." + str(u)[-4:] for u in devs))
+              ver = str(info.get("CFBundleShortVersionString") or "1.0")
+              title = str(info.get("CFBundleDisplayName") or info.get("CFBundleName") or "Reef Aquarium Simulator")
+
+              tag = "ios-b%s" % BUILD_NO
+              asset = "ReefKeeper-b%s.ipa" % BUILD_NO
+              size_mb = os.path.getsize(ipa) / 1048576.0
+              print("=== GitHub Release: %s ===" % tag)
+              st, rel = call("POST", "/repos/%s/%s/releases" % (OWNER, REPO), {
+                  "tag_name": tag, "target_commitish": branch, "name": "iOS test yapi %s (%s)" % (BUILD_NO, ver),
+                  "body": "Ad Hoc test yapisi (Codemagic). Kurulum icin Pages sayfasini kullan.", "draft": False, "prerelease": False})
+              first = (st, str(rel)[:300])
+              if st == 422:
+                  st, rel = call("GET", "/repos/%s/%s/releases/tags/%s" % (OWNER, REPO, urllib.parse.quote(tag, safe="")))
+              if st not in (200, 201) or not isinstance(rel, dict) or "id" not in rel:
+                  raise Fail("release olusturulamadi (HTTP %s): %s" % first)
+              rid = rel["id"]
+
+              def drop_asset():
+                  s2, r2 = call("GET", "/repos/%s/%s/releases/%s" % (OWNER, REPO, rid))
+                  if s2 == 200 and isinstance(r2, dict):
+                      for a in r2.get("assets") or []:
+                          if a.get("name") == asset:
+                              call("DELETE", "/repos/%s/%s/releases/assets/%s" % (OWNER, REPO, a["id"]))
+
+              drop_asset()
+              ipa_url = None
+              for k in range(3):
+                  print("IPA yukleniyor: %.1f MB (deneme %d) ..." % (size_mb, k + 1))
+                  st, js = call("POST", "/repos/%s/%s/releases/%s/assets?%s" % (OWNER, REPO, rid, urllib.parse.urlencode({"name": asset})),
+                                base=UPLOADS, headers={"Content-Type": "application/octet-stream"}, upload=ipa, tries=1)
+                  if st == 201 and isinstance(js, dict) and js.get("browser_download_url"):
+                      ipa_url = js["browser_download_url"]
+                      break
+                  print("  yukleme basarisiz (HTTP %s): %s" % (st, str(js)[:200]))
+                  drop_asset()
+                  time.sleep(5)
+              if not ipa_url:
+                  raise Fail("IPA GitHub'a yuklenemedi")
+              print("IPA yuklendi: %s" % ipa_url)
+
+              base_url = "%s/%s" % (SITE, REPO)
+              manifest_name = "m%s.plist" % BUILD_NO
+              assets = [{"kind": "software-package", "url": ipa_url}]
+              for env_name, fname, kind in (("RK_ICON57", "icon57.png", "display-image"), ("RK_ICON512", "icon512.png", "full-size-image")):
+                  pth = os.environ.get(env_name, "")
+                  if pth and os.path.isfile(pth):
+                      put_file(fname, open(pth, "rb").read(), branch, "ikon %s" % fname)
+                      assets.append({"kind": kind, "needs-shine": False, "url": "%s/%s" % (base_url, fname)})
+              manifest = {"items": [{"assets": assets, "metadata": {
+                  "bundle-identifier": bid, "bundle-version": ver, "kind": "software", "title": title}}]}
+              put_file(manifest_name, plistlib.dumps(manifest, fmt=plistlib.FMT_XML), branch, "yapi %s manifest" % BUILD_NO)
+              itms = "itms-services://?action=download-manifest&url=%s/%s" % (base_url, manifest_name)
+              html = (INDEX_TEMPLATE.replace("@@TITLE@@", title).replace("@@VERSION@@", ver).replace("@@BUILD@@", BUILD_NO)
+                      .replace("@@DATE@@", datetime.datetime.now(datetime.timezone.utc).strftime("%d.%m.%Y %H:%M UTC"))
+                      .replace("@@ITMS@@", itms.replace("&", "&amp;")))
+              put_file("index.html", html.encode("ascii", "xmlcharrefreplace"), branch, "yapi %s kurulum sayfasi" % BUILD_NO)
+              ensure_pages(branch)
+              print("")
+              print("=== YAYINLANDI ===")
+              print("Kurulum sayfasi (iPhone'da Safari ile ac):")
+              print("  %s/" % base_url)
+              print("Sayfada 'yapi %s' yazmali. Pages ilk acilista ya da her yayindan sonra 1-3 dk gec guncellenebilir." % BUILD_NO)
+              print("Ilk acilista 'Developer Mode gerekli' uyarisi cikarsa (iOS 16+): Ayarlar > Gizlilik ve Guvenlik > Gelistirici Modu > Ac > telefon yeniden baslar > Ac.")
+              print("DURUM: LINK YAYINLANDI")
+
+
+          def main():
+              try:
+                  if len(sys.argv) > 1 and sys.argv[1] == "--check":
+                      check()
+                      return 0
+                  if len(sys.argv) < 2:
+                      print("kullanim: publish_link.py IPA_YOLU | --check")
+                      return 2
+                  publish(sys.argv[1])
+                  return 0
+              except Fail as e:
+                  print("HATA: %s" % e)
+                  return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          RKPY
+          python3 -m py_compile "$TOOLS/devices_check.py" "$TOOLS/profile_check.py" "$TOOLS/export_adhoc.py" "$TOOLS/publish_link.py" || { echo "HATA: yardimci arac derlenemedi"; exit 1; }
+          ls -la "$TOOLS"
+
+          echo "=== On kontrol 1/2: GitHub yayin deposu ==="
+          if ! python3 "$TOOLS/publish_link.py" --check; then
+            echo "DURUM: ON KONTROL BASARISIZ (GitHub). Yukaridaki mesaja gore duzeltip yeniden calistir; Unity zip'i henuz indirilmedi, sure harcanmadi."
+            exit 1
+          fi
+
+          echo "=== On kontrol 2/2: Apple hesabinda kayitli iOS cihazlar ==="
+          : > "$TOOLS/devices.json"
+          if ! app-store-connect list-devices --platform IOS --status ENABLED --json > "$TOOLS/devices.json" 2> "$TOOLS/devices.err"; then
+            echo "UYARI: filtreli cihaz listesi alinamadi, filtresiz deneniyor:"
+            head -c 400 "$TOOLS/devices.err" || true
+            : > "$TOOLS/devices.json"
+            app-store-connect list-devices --json > "$TOOLS/devices.json" 2> "$TOOLS/devices.err" || { echo "UYARI: cihaz listesi alinamadi:"; head -c 600 "$TOOLS/devices.err" || true; }
+          fi
+          [ -s "$TOOLS/devices.json" ] || cp "$TOOLS/devices.err" "$TOOLS/devices.json" 2>/dev/null || true
+          python3 "$TOOLS/devices_check.py" "$TOOLS/devices.json" "$TOOLS/enabled_udids.txt"
+          RC=$?
+          if [ "$RC" -eq 3 ]; then
+            echo "DURUM: ON KONTROL BASARISIZ (cihaz). developer.apple.com > Certificates, IDs & Profiles > Devices bolumune iPhone'un UDID'sini ekle, sonra yeniden calistir."
+            exit 1
+          fi
+          echo "ON KONTROL TAMAM"
+
+      - name: 3 - Unity iOS projesini indir ve ac
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          : "${PROJECT_ZIP_URL:?PROJECT_ZIP_URL tanimli degil: Codemagic > uygulama > Environment variables, grup rk_signing}"
+          WORK="$CM_BUILD_DIR/ios_work"
+          rm -rf "$WORK"; mkdir -p "$WORK/src"
+          ZIP="$WORK/rkios.zip"
+          valid_zip() { python3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); sys.exit(0 if len(z.namelist())>10 else 1)" "$1" 2>/dev/null; }
+          case "$PROJECT_ZIP_URL" in
+            *drive.google.com*|*docs.google.com*|*drive.usercontent.google.com*)
+              FID=$(echo "$PROJECT_ZIP_URL" | sed -nE 's#.*/d/([A-Za-z0-9_-]+).*#\1#p; s#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n 1)
+              echo "Drive dosya kimligi bulundu mu: ${FID:+evet}"
+              python3 -m pip install --quiet --upgrade gdown 2>/dev/null || python3 -m pip install --quiet --break-system-packages --upgrade gdown
+              python3 -m gdown --fuzzy "$PROJECT_ZIP_URL" -O "$ZIP" || true
+              if ! valid_zip "$ZIP" && [ -n "${FID:-}" ]; then
+                echo "gdown basarisiz; dogrudan indirme deneniyor"
+                curl -L --fail --retry 3 -o "$ZIP" "https://drive.usercontent.google.com/download?id=${FID}&export=download&confirm=t" || true
+              fi
+              ;;
+            *)
+              curl -L --fail --retry 3 -o "$ZIP" "$PROJECT_ZIP_URL"
+              ;;
+          esac
+          ls -la "$ZIP" || true
+          if ! valid_zip "$ZIP"; then
+            echo "HATA: indirilen dosya gecerli bir zip degil. Baglanti 'Anyone with the link' olmali ve dosya RKios.zip olmali."
+            head -c 600 "$ZIP" || true
+            exit 1
+          fi
+          unzip -q "$ZIP" -d "$WORK/src" || true
+          if [ -z "$(find "$WORK/src" -maxdepth 4 -name 'Unity-iPhone.xcodeproj' 2>/dev/null | head -n 1)" ]; then
+            echo "Unity-iPhone.xcodeproj bulunamadi; zip yol ayiraclari duzeltilerek yeniden aciliyor"
+            rm -rf "$WORK/src"; mkdir -p "$WORK/src"
+            python3 - "$ZIP" "$WORK/src" <<'PYZ'
+          import sys, os, zipfile
+          zf = zipfile.ZipFile(sys.argv[1]); dst = sys.argv[2]; n = 0
+          for info in zf.infolist():
+              name = info.filename.replace("\\", "/")
+              if name.startswith("/") or ".." in name.split("/"):
+                  continue
+              out = os.path.join(dst, name)
+              if name.endswith("/"):
+                  os.makedirs(out, exist_ok=True); continue
+              os.makedirs(os.path.dirname(out), exist_ok=True)
+              with zf.open(info) as src, open(out, "wb") as f:
+                  while True:
+                      b = src.read(1 << 20)
+                      if not b: break
+                      f.write(b)
+              n += 1
+          print("yeniden acilan dosya:", n)
+          PYZ
+          fi
+          rm -f "$ZIP"
+          echo "Acildi: $(find "$WORK/src" -type f | wc -l | tr -d ' ') dosya"
+
+      - name: 4 - Projeyi hazirla (izinler, surum, imza yamasi, Pods)
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          WORK="$CM_BUILD_DIR/ios_work"
+          XCODEPROJ=$(find "$WORK/src" -maxdepth 4 -name "Unity-iPhone.xcodeproj" -type d | head -n 1 || true)
+          if [ -z "$XCODEPROJ" ]; then
+            echo "HATA: Unity-iPhone.xcodeproj bulunamadi. Zip icerigi (ilk 80 satir):"
+            find "$WORK/src" -maxdepth 3 | head -n 80
+            exit 1
+          fi
+          PROJ_DIR="$(cd "$(dirname "$XCODEPROJ")" && pwd)"
+          BUILD_NO="${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-1}}"
+          echo "PROJ_DIR=$PROJ_DIR" >> "$CM_ENV"
+          echo "BUILD_NO=$BUILD_NO" >> "$CM_ENV"
+          cd "$PROJ_DIR"
+          echo "=== Proje klasoru: $PROJ_DIR ==="
+          ls -la | sed -n '1,60p' || true
+
+          echo "=== Calistirma izinleri (Windows zip'i izin bitlerini kaybeder) ==="
+          find . -type f \( -name "*.sh" -o -name "MapFileParser*" -o -name "*.command" -o -name "usymtool*" \) -print -exec chmod +x {} \;
+          chmod -R u+rwX .
+          python3 - <<'PYX'
+          import os
+          MACHO = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+          n = 0
+          for d, dirs, files in os.walk("."):
+              for f in files:
+                  p = os.path.join(d, f)
+                  try:
+                      if os.path.islink(p) or not os.path.isfile(p):
+                          continue
+                      with open(p, "rb") as fh:
+                          head = fh.read(4)
+                      if (head in MACHO or head[:2] == b"#!") and not os.access(p, os.X_OK):
+                          os.chmod(p, os.stat(p).st_mode | 0o111)
+                          n += 1
+                  except OSError:
+                      pass
+          print("calistirma izni verilen dosya (Mach-O ve betik):", n)
+          PYX
+
+          echo "=== Yapi numarasi $BUILD_NO Info.plist'e yaziliyor ==="
+          PLIST="$PROJ_DIR/Info.plist"
+          if [ ! -f "$PLIST" ]; then PLIST=$(find "$PROJ_DIR" -maxdepth 2 -name Info.plist -not -path "*/UnityFramework/*" | head -n 1 || true); fi
+          echo "Info.plist: $PLIST"
+          plutil -replace CFBundleVersion -string "$BUILD_NO" "$PLIST"
+          plutil -p "$PLIST" | grep -E "CFBundle(Short)?Version|CFBundleIdentifier|CFBundleExecutable|ITSAppUses|NSUserTracking|GADApplicationIdentifier|MinimumOSVersion|UIRequired|CFBundleIconName" || true
+
+          echo "=== Uygulama ikonu: App Store ikonunda alfa kanali olmamali ==="
+          ICONSET=$(find "$PROJ_DIR" -type d -name "AppIcon.appiconset" -not -path "*/Pods/*" 2>/dev/null | head -n 1 || true)
+          if [ -n "$ICONSET" ]; then
+            echo "Ikon seti: $ICONSET ($(ls "$ICONSET" | wc -l | tr -d ' ') dosya)"
+            for png in "$ICONSET"/*.png; do
+              [ -f "$png" ] || continue
+              HA=$(sips -g hasAlpha "$png" 2>/dev/null | awk '/hasAlpha/{print $2}' || true)
+              if [ "$HA" = "yes" ]; then
+                echo "alfa var, kaldiriliyor: $(basename "$png")"
+                if sips -s format jpeg -s formatOptions best "$png" --out "$png.jpg" >/dev/null 2>&1 && sips -s format png "$png.jpg" --out "$png" >/dev/null 2>&1; then :; else echo "UYARI: alfa kaldirilamadi: $png"; fi
+                rm -f "$png.jpg"
+              fi
+            done
+          else
+            echo "UYARI: AppIcon.appiconset bulunamadi"
+          fi
+
+          echo "=== Imza yamasi araci yaziliyor ==="
+          cat > "$WORK/patch_signing.py" <<'PY'
+          import re, sys, pathlib
+          # Framework ve resource-bundle hedeflerinin imzasini kapatir (uygulama hedefine dokunmaz).
+          # Framework, uygulamaya gomulurken uygulamanin kimligiyle yeniden imzalanir (CodeSignOnCopy).
+          WANT_TYPES = ("com.apple.product-type.framework", "com.apple.product-type.bundle")
+          NEW_SETTINGS = [("CODE_SIGNING_ALLOWED", "NO"), ("CODE_SIGNING_REQUIRED", "NO"),
+                          ("CODE_SIGN_IDENTITY", '""'), ("CODE_SIGN_STYLE", "Manual")]
+          DROP_KEYS = set(k for k, _ in NEW_SETTINGS) | {"PROVISIONING_PROFILE_SPECIFIER", "PROVISIONING_PROFILE"}
+          TARGET_RE = re.compile(r'\n\t\t([0-9A-Fa-f]{24}) /\* ([^\n]*?) \*/ = \{\n\t\t\tisa = PBXNativeTarget;\n(.*?)\n\t\t\};', re.S)
+          LIST_RE = re.compile(r'\n\t\t([0-9A-Fa-f]{24}) /\* [^\n]*? \*/ = \{\n\t\t\tisa = XCConfigurationList;\n\t\t\tbuildConfigurations = \(\n(.*?)\n\t\t\t\);', re.S)
+          CFG_HEAD = re.compile(r'^\t\t([0-9A-Fa-f]{24}) /\* .* \*/ = \{$')
+
+          def patch_file(path):
+              p = pathlib.Path(path)
+              if not p.exists():
+                  print("imza-yamasi: dosya yok:", path); return 0
+              raw = p.read_text(encoding="utf-8", errors="surrogateescape")
+              text = raw.replace("\r\n", "\n")
+              lists = {}
+              for m in LIST_RE.finditer(text):
+                  lists[m.group(1)] = re.findall(r'([0-9A-Fa-f]{24})', m.group(2))
+              wanted = {}
+              for m in TARGET_RE.finditer(text):
+                  name, body = m.group(2), m.group(3)
+                  bl = re.search(r'buildConfigurationList = ([0-9A-Fa-f]{24})', body)
+                  pt = re.search(r'productType = "?([^";\s]+)"?;', body)
+                  if bl and pt and pt.group(1) in WANT_TYPES:
+                      for cid in lists.get(bl.group(1), []):
+                          wanted[cid] = name
+              if not wanted:
+                  print("imza-yamasi: yamalanacak hedef yok:", path); return 0
+              lines = text.split("\n"); out = []; i = 0; done = []
+              while i < len(lines):
+                  ln = lines[i]; out.append(ln); i += 1
+                  m = CFG_HEAD.match(ln)
+                  if not (m and m.group(1) in wanted and i < len(lines) and lines[i] == "\t\t\tisa = XCBuildConfiguration;"):
+                      continue
+                  while i < len(lines) and lines[i] != "\t\t\tbuildSettings = {":
+                      out.append(lines[i]); i += 1
+                  if i >= len(lines):
+                      break
+                  out.append(lines[i]); i += 1
+                  for k, v in NEW_SETTINGS:
+                      out.append("\t\t\t\t%s = %s;" % (k, v))
+                  while i < len(lines) and lines[i] != "\t\t\t};":
+                      l = lines[i]
+                      base = l.strip().split(" = ")[0].strip().strip('"').split("[")[0]
+                      if base not in DROP_KEYS:
+                          out.append(l)
+                      i += 1
+                  done.append(wanted[m.group(1)])
+              p.with_suffix(p.suffix + ".orig").write_text(raw, encoding="utf-8", errors="surrogateescape")
+              p.write_text("\n".join(out), encoding="utf-8", errors="surrogateescape")
+              print("imza-yamasi: %s -> %d yapilandirma, hedefler: %s" % (path, len(done), ", ".join(sorted(set(done)))))
+              return len(done)
+
+          total = 0
+          for a in sys.argv[1:]:
+              try:
+                  total += patch_file(a)
+              except Exception as e:
+                  print("imza-yamasi UYARI:", a, repr(e))
+          print("imza-yamasi toplam:", total)
+          PY
+          echo "=== Imza yamasi: Unity-iPhone.xcodeproj ==="
+          python3 "$WORK/patch_signing.py" "$PROJ_DIR/Unity-iPhone.xcodeproj/project.pbxproj"
+
+          if [ -f Podfile ] && grep -Eq "^[[:space:]]*pod[[:space:]]+['\"]" Podfile; then
+            echo "=== Podfile'da pod var ==="
+            cat Podfile
+            pod install --repo-update
+            if [ -d Unity-iPhone.xcworkspace ]; then echo "USE_WORKSPACE=1" >> "$CM_ENV"; fi
+            echo "=== Imza yamasi: Pods ==="
+            python3 "$WORK/patch_signing.py" "$PROJ_DIR/Pods/Pods.xcodeproj/project.pbxproj"
+          else
+            echo "Podfile yok ya da icinde pod yok (paketler Swift Package Manager ile gelir): pod install atlandi, .xcodeproj ile derlenecek"
+          fi
+
+          echo "=== Ozet: surum, imza, hedef ayarlari ==="
+          grep -c "XCRemoteSwiftPackageReference" Unity-iPhone.xcodeproj/project.pbxproj || true
+          grep -hE "^[[:space:]]+(CODE_SIGN_STYLE|DEVELOPMENT_TEAM|PRODUCT_BUNDLE_IDENTIFIER|IPHONEOS_DEPLOYMENT_TARGET|CODE_SIGN_ENTITLEMENTS|MARKETING_VERSION|CURRENT_PROJECT_VERSION) = " Unity-iPhone.xcodeproj/project.pbxproj | sed -E 's/^[[:space:]]+//' | sort | uniq -c | sort -rn | head -n 40 || true
+          for e in Unity-iPhone/*.entitlements; do [ -f "$e" ] && { echo "--- $e"; cat "$e"; }; done || true
+
+      - name: 5 - Kod imzasi (Ad Hoc profil + sertifika)
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          : "${CERTIFICATE_PRIVATE_KEY:?CERTIFICATE_PRIVATE_KEY tanimli degil: Codemagic > uygulama > Environment variables, grup rk_signing}"
+          fix_key() {
+            case "$CERTIFICATE_PRIVATE_KEY" in
+              *"BEGIN OPENSSH PRIVATE KEY"*) echo "HATA: anahtar OPENSSH bicimde. ssh-keygen komutunu -m PEM ile yeniden calistir."; exit 1;;
+            esac
+            BODY=$(printf '%s' "$CERTIFICATE_PRIVATE_KEY" | sed -E 's/-----(BEGIN|END)[A-Z ]*PRIVATE KEY-----//g' | tr -d ' \r\n\t')
+            if [ "${#BODY}" -lt 1200 ]; then echo "HATA: CERTIFICATE_PRIVATE_KEY cok kisa (${#BODY} karakter): anahtarin tamami yapistirilmamis."; exit 1; fi
+            WRAPPED=$(printf '%s' "$BODY" | fold -w 64)
+            export CERTIFICATE_PRIVATE_KEY="$(printf -- '-----BEGIN RSA PRIVATE KEY-----\n%s\n-----END RSA PRIVATE KEY-----' "$WRAPPED")"
+            echo "Anahtar bicimi duzeltildi (${#BODY} karakter govde)"
+          }
+          fix_key
+          cd "$PROJ_DIR"
+          keychain initialize
+          get_adhoc() { app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_ADHOC --create; }
+          echo "=== Ad Hoc profil + dagitim sertifikasi ==="
+          get_adhoc
+          set +e
+          python3 "$RK_TOOLS/profile_check.py" "$RK_TOOLS/enabled_udids.txt"
+          PC=$?
+          set -e
+          if [ "$PC" -eq 4 ]; then
+            echo "=== Profilde yeni kaydedilen cihaz(lar) eksik: eski Ad Hoc profil silinip yeniden olusturulacak ==="
+            STALE_UUID=$(sed -n '1p' "$RK_TOOLS/profile_uuid.txt")
+            STALE_FILE=$(sed -n '2p' "$RK_TOOLS/profile_uuid.txt")
+            app-store-connect list-profiles --type IOS_APP_ADHOC --json > "$RK_TOOLS/profiles.json" 2> "$RK_TOOLS/profiles.err" || { echo "UYARI: profil listesi alinamadi:"; head -c 600 "$RK_TOOLS/profiles.err" || true; }
+            STALE_ID=$(python3 "$RK_TOOLS/profile_check.py" --find-id "$RK_TOOLS/profiles.json" "$STALE_UUID" || true)
+            if [ -z "$STALE_ID" ]; then
+              echo "HATA: eski profilin Apple kimligi bulunamadi. developer.apple.com > Certificates, IDs & Profiles > Profiles bolumunden Ad Hoc profilini elle sil ve yeniden calistir."
+              exit 1
+            fi
+            app-store-connect delete-profile "$STALE_ID" --ignore-not-found
+            rm -f "$STALE_FILE"
+            get_adhoc
+            python3 "$RK_TOOLS/profile_check.py" "$RK_TOOLS/enabled_udids.txt"
+          elif [ "$PC" -ne 0 ]; then
+            echo "HATA: Ad Hoc profil kontrolu basarisiz (kod $PC)."
+            exit 1
+          fi
+          keychain add-certificates
+          xcode-project use-profiles --project "$PROJ_DIR/Unity-iPhone.xcodeproj"
+          echo "=== Anahtarlikta imzalama kimlikleri ==="
+          security find-identity -v -p codesigning || true
+
+      - name: 6 - IPA derle (arsiv + disa aktar, Ad Hoc)
+        script: |
+          #!/usr/bin/env bash
+          set -uo pipefail
+          cd "$CM_BUILD_DIR"
+          rm -rf /tmp/xcodebuild_logs || true
+          FLAGS="-destination generic/platform=iOS DEVELOPMENT_TEAM=$TEAM_ID COMPILER_INDEX_STORE_ENABLE=NO"
+          echo "=== Swift Package Manager paketleri cozuluyor (AdMob vb.) ==="
+          xcodebuild -resolvePackageDependencies -project "$PROJ_DIR/Unity-iPhone.xcodeproj" -scheme "$XCODE_SCHEME" 2>&1 | tail -n 40 || true
+          echo "=== xcodebuild -list ==="
+          xcodebuild -list -project "$PROJ_DIR/Unity-iPhone.xcodeproj" || true
+          if [ "${USE_WORKSPACE:-0}" = "1" ]; then
+            TARGET_ARGS=(--workspace "$PROJ_DIR/Unity-iPhone.xcworkspace")
+          else
+            TARGET_ARGS=(--project "$PROJ_DIR/Unity-iPhone.xcodeproj")
+          fi
+          xcode-project build-ipa "${TARGET_ARGS[@]}" --scheme "$XCODE_SCHEME" --archive-flags="$FLAGS"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            echo "=== DERLEME HATASI (cikis kodu $RC): xcodebuild kayitlarindan hata satirlari ==="
+            for f in /tmp/xcodebuild_logs/*.log; do
+              [ -f "$f" ] || continue
+              echo "--- $f"
+              grep -nE "error:|\*\* (ARCHIVE|BUILD|EXPORT) FAILED|requires a development team|No signing certificate|No profile|Provisioning profile|is not a valid|Undefined symbols|fatal error|failed with exit code" "$f" | head -n 80
+            done
+            ARCHIVE=$(ls -d build/ios/xcarchive/*.xcarchive 2>/dev/null | head -n 1 || true)
+            PROF=$(ls -t "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision 2>/dev/null | head -n 1 || true)
+            if [ -n "$ARCHIVE" ] && [ -n "$PROF" ]; then
+              echo "=== Arsiv hazir; Ad Hoc disa aktarma elle deneniyor ==="
+              if python3 "$RK_TOOLS/export_adhoc.py" "$ARCHIVE" "$PROF"; then RC=0; fi
+            fi
+            if [ "$RC" -ne 0 ]; then exit "$RC"; fi
+          fi
+          echo "=== IPA ==="
+          ls -la build/ios/ipa || true
+
+      - name: 7 - Linki yayinla (GitHub Release + Pages)
+        script: |
+          #!/usr/bin/env bash
+          set -uo pipefail
+          cd "$CM_BUILD_DIR"
+          IPA=$(ls -t build/ios/ipa/*.ipa 2>/dev/null | head -n 1 || true)
+          if [ -z "$IPA" ]; then echo "HATA: build/ios/ipa icinde .ipa yok"; exit 1; fi
+          ls -la "$IPA"
+          echo "=== Kurulum penceresi icin uygulama ikonu (yoksa atlanir) ==="
+          ICONSET=$(find "$PROJ_DIR" -type d -name "AppIcon.appiconset" -not -path "*/Pods/*" 2>/dev/null | head -n 1 || true)
+          if [ -n "$ICONSET" ]; then
+            BIG=$(ls -S "$ICONSET"/*.png 2>/dev/null | head -n 1 || true)
+            if [ -n "$BIG" ]; then
+              sips -z 57 57 "$BIG" --out "$RK_TOOLS/icon57.png" >/dev/null 2>&1 || rm -f "$RK_TOOLS/icon57.png"
+              sips -z 512 512 "$BIG" --out "$RK_TOOLS/icon512.png" >/dev/null 2>&1 || rm -f "$RK_TOOLS/icon512.png"
+            fi
+          fi
+          export RK_ICON57="$RK_TOOLS/icon57.png" RK_ICON512="$RK_TOOLS/icon512.png"
+          python3 "$RK_TOOLS/publish_link.py" "$IPA"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            echo "DURUM: LINK YAYINLANMADI (IPA yine de Artifacts bolumunde)"
+            exit "$RC"
+          fi
+
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+
+  testflight-api:
+    name: 4 - TestFlight API tanisi + inceleme gonder (zip gerekmez)
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    integrations:
+      app_store_connect: reefkeeper
+    environment:
+      groups:
+        - rk_signing
+      vars:
+        ASC_APP_ID: "6848757028"
+        SUBMIT_REVIEW: "yes"
+      xcode: latest
+    scripts:
+      - name: TestFlight tanisi ve Beta App Review gonderimi
+        script: |
+          #!/usr/bin/env bash
+          set -uo pipefail
+          cat > "$CM_BUILD_DIR/asc_diag.py" <<'RKPY'
+          #!/usr/bin/env python3
+          # App Store Connect API ile TestFlight tanisi; istenirse build'i Beta App Review'a gonderir.
+          # API anahtari Codemagic entegrasyonundan ortam degiskeni olarak gelir; hicbir yere yazdirilmaz.
+          # Kisisel degerler (telefon, e-posta, ad) yazdirilmaz: yalniz "dolu / bos" bilgisi verilir.
+          import os, sys, json, time, base64, subprocess, tempfile, urllib.parse
+
+          ISSUER = os.environ.get("APP_STORE_CONNECT_ISSUER_ID", "").strip()
+          KEYID = os.environ.get("APP_STORE_CONNECT_KEY_IDENTIFIER", "").strip()
+          PRIV = os.environ.get("APP_STORE_CONNECT_PRIVATE_KEY", "")
+          APP_ID = os.environ.get("ASC_APP_ID", "").strip()
+          BASE = os.environ.get("ASC_API_BASE", "https://api.appstoreconnect.apple.com").rstrip("/")
+          SUBMIT = os.environ.get("SUBMIT_REVIEW", "yes").strip().lower() in ("yes", "evet", "true", "1")
+          WANT_BUILD = os.environ.get("RK_BUILD_NO", "").strip()
+
+
+          def b64u(b):
+              return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+          def der_to_raw(sig, size=32):
+              if not sig or sig[0] != 0x30:
+                  raise ValueError("imza DER degil")
+              i = 2
+              if sig[1] & 0x80:
+                  i = 2 + (sig[1] & 0x7F)
+              if sig[i] != 0x02:
+                  raise ValueError("imza r yok")
+              rl = sig[i + 1]
+              r = sig[i + 2:i + 2 + rl]
+              i = i + 2 + rl
+              if sig[i] != 0x02:
+                  raise ValueError("imza s yok")
+              sl = sig[i + 1]
+              s = sig[i + 2:i + 2 + sl]
+              r = r.lstrip(b"\x00").rjust(size, b"\x00")
+              s = s.lstrip(b"\x00").rjust(size, b"\x00")
+              return r + s
+
+
+          _tok = {"t": None, "at": 0}
+
+
+          def token():
+              if _tok["t"] and time.time() - _tok["at"] < 600:
+                  return _tok["t"]
+              key = PRIV.replace("\\n", "\n").strip()
+              if "BEGIN" not in key:
+                  body = "".join(key.split())
+                  key = "-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----" % "\n".join(body[i:i + 64] for i in range(0, len(body), 64))
+              fd, kp = tempfile.mkstemp(prefix="rkk_")
+              try:
+                  os.write(fd, (key + "\n").encode("ascii"))
+                  os.close(fd)
+                  os.chmod(kp, 0o600)
+                  now = int(time.time())
+                  header = {"alg": "ES256", "kid": KEYID, "typ": "JWT"}
+                  payload = {"iss": ISSUER, "iat": now, "exp": now + 900, "aud": "appstoreconnect-v1"}
+                  si = b64u(json.dumps(header, separators=(",", ":")).encode()) + "." + b64u(json.dumps(payload, separators=(",", ":")).encode())
+                  r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", kp], input=si.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                  if r.returncode != 0:
+                      raise RuntimeError("openssl imza hatasi: " + r.stderr.decode("utf-8", "replace")[:200])
+                  sig = der_to_raw(r.stdout)
+              finally:
+                  if os.path.exists(kp):
+                      os.unlink(kp)
+              _tok["t"] = si + "." + b64u(sig)
+              _tok["at"] = time.time()
+              return _tok["t"]
+
+
+          def api(method, path, body=None):
+              """(http_kodu, json_ya_da_metin, ilgili_yanit_basliklari) doner."""
+              fo, out = tempfile.mkstemp(prefix="rka_")
+              fh, hdr = tempfile.mkstemp(prefix="rkh_")
+              os.close(fo)
+              os.close(fh)
+              bodyfile = None
+              try:
+                  cmd = ["curl", "-sS", "-g", "-D", hdr, "-o", out, "-w", "%{http_code}", "-X", method,
+                         "-H", "Authorization: Bearer " + token(), "-H", "Accept: application/json", "--max-time", "120"]
+                  if body is not None:
+                      fb, bodyfile = tempfile.mkstemp(prefix="rkb_")
+                      with os.fdopen(fb, "w") as f:
+                          f.write(json.dumps(body))
+                      cmd += ["-H", "Content-Type: application/json", "--data-binary", "@" + bodyfile]
+                  cmd.append(BASE + path)
+                  r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                  if r.returncode != 0:
+                      return 0, "curl %d: %s" % (r.returncode, r.stderr.decode("utf-8", "replace").strip()[:200]), ""
+                  code = int(r.stdout.decode().strip() or 0)
+                  raw = open(out, "rb").read()
+                  try:
+                      js = json.loads(raw.decode("utf-8")) if raw else None
+                  except ValueError:
+                      js = raw.decode("utf-8", "replace")[:300]
+                  keep = []
+                  for line in open(hdr, encoding="utf-8", errors="replace").read().splitlines():
+                      low = line.lower()
+                      if ":" in line and any(w in low.split(":", 1)[0] for w in ("apple", "request", "correlation")):
+                          keep.append(line.strip())
+                  return code, js, "\n".join(keep)
+              finally:
+                  for p in (out, hdr, bodyfile):
+                      if p and os.path.exists(p):
+                          os.unlink(p)
+
+
+          def errors_text(js):
+              if isinstance(js, dict) and isinstance(js.get("errors"), list):
+                  out = []
+                  for e in js["errors"]:
+                      out.append("  hata: status=%s code=%s title=%s detail=%s%s" % (
+                          e.get("status"), e.get("code"), e.get("title"), e.get("detail"),
+                          (" source=%s" % json.dumps(e.get("source"))) if e.get("source") else ""))
+                  return "\n".join(out)
+              return "  yanit: %s" % str(js)[:300]
+
+
+          def filled(v):
+              return "dolu" if v not in (None, "", False) else "BOS"
+
+
+          def section(title):
+              print("")
+              print("=== %s ===" % title)
+
+
+          def attrs(js):
+              d = js.get("data") if isinstance(js, dict) else None
+              if isinstance(d, dict):
+                  return d.get("attributes") or {}
+              return {}
+
+
+          def datalist(js):
+              d = js.get("data") if isinstance(js, dict) else None
+              return d if isinstance(d, list) else []
+
+
+          def safe(fn):
+              try:
+                  return fn()
+              except Exception as e:
+                  print("UYARI: bolum hatasi: %r" % (e,))
+                  return None
+
+
+          def main():
+              if not (ISSUER and KEYID and PRIV and APP_ID):
+                  print("HATA: App Store Connect anahtar bilgileri ya da ASC_APP_ID yok (entegrasyon 'reefkeeper' secili olmali).")
+                  return 1
+              try:
+                  token()
+              except Exception as e:
+                  print("HATA: JWT olusturulamadi: %r" % (e,))
+                  return 1
+
+              section("Uygulama")
+              st, js, _ = api("GET", "/v1/apps/%s" % APP_ID)
+              if st == 401:
+                  print("HATA: Apple API 401 (yetkisiz): API anahtarinin rolu yetmiyor ya da anahtar iptal edilmis.")
+                  print(errors_text(js))
+                  return 1
+              if st == 200:
+                  a = attrs(js)
+                  print("ad: %s  paket: %s  ana dil: %s" % (a.get("name"), a.get("bundleId"), a.get("primaryLocale")))
+              else:
+                  print("uygulama okunamadi (HTTP %s)" % st)
+                  print(errors_text(js))
+
+              section("Beta App Review bilgileri (degerler yazdirilmaz)")
+
+              def s_review():
+                  st, js, _ = api("GET", "/v1/apps/%s/betaAppReviewDetail" % APP_ID)
+                  if st != 200:
+                      print("HTTP %s" % st)
+                      print(errors_text(js))
+                      return
+                  a = attrs(js)
+                  for k in ("contactFirstName", "contactLastName", "contactPhone", "contactEmail", "notes"):
+                      print("  %s: %s" % (k, filled(a.get(k))))
+                  print("  demoAccountRequired: %s" % a.get("demoAccountRequired"))
+              safe(s_review)
+
+              section("Beta App Description / geri bildirim e-postasi")
+
+              def s_loc():
+                  st, js, _ = api("GET", "/v1/apps/%s/betaAppLocalizations" % APP_ID)
+                  if st != 200:
+                      print("HTTP %s" % st)
+                      print(errors_text(js))
+                      return
+                  for d in datalist(js):
+                      a = d.get("attributes") or {}
+                      print("  dil %s: aciklama %d karakter, feedbackEmail %s, privacyPolicyUrl %s" % (
+                          a.get("locale"), len(a.get("description") or ""), filled(a.get("feedbackEmail")), filled(a.get("privacyPolicyUrl"))))
+                  if not datalist(js):
+                      print("  hic yerellestirme yok")
+              safe(s_loc)
+
+              section("Build'ler (son 10)")
+              builds = []
+
+              def s_builds():
+                  st, js, _ = api("GET", "/v1/builds?filter[app]=%s&sort=-uploadedDate&limit=10&include=preReleaseVersion" % APP_ID)
+                  if st != 200:
+                      print("HTTP %s" % st)
+                      print(errors_text(js))
+                      return
+                  pre = {}
+                  for inc in (js.get("included") or []):
+                      if inc.get("type") == "preReleaseVersions":
+                          pre[inc.get("id")] = (inc.get("attributes") or {}).get("version")
+                  for d in datalist(js):
+                      a = d.get("attributes") or {}
+                      rel = ((d.get("relationships") or {}).get("preReleaseVersion") or {}).get("data") or {}
+                      builds.append({"id": d.get("id"), "no": str(a.get("version")), "ver": pre.get(rel.get("id")), "state": a.get("processingState"),
+                                     "expired": a.get("expired"), "enc": a.get("usesNonExemptEncryption"), "up": a.get("uploadedDate")})
+                  for b in builds:
+                      st2, js2, _ = api("GET", "/v1/builds/%s/buildBetaDetail" % b["id"])
+                      a2 = attrs(js2) if st2 == 200 else {}
+                      print("  yapi %s (surum %s): isleme=%s sureDoldu=%s sifreleme=%s yuklendi=%s | dahili=%s harici=%s otoBildirim=%s" % (
+                          b["no"], b["ver"], b["state"], b["expired"], b["enc"], b["up"], a2.get("internalBuildState"), a2.get("externalBuildState"), a2.get("autoNotifyEnabled")))
+                  if not builds:
+                      print("  build yok")
+              safe(s_builds)
+
+              target = None
+              for b in builds:
+                  if WANT_BUILD and b["no"] == WANT_BUILD:
+                      target = b
+                      break
+              if target is None and not WANT_BUILD:
+                  for b in builds:
+                      if b["state"] == "VALID":
+                          target = b
+                          break
+
+              section("Test gruplari")
+
+              def s_groups():
+                  st, js, _ = api("GET", "/v1/apps/%s/betaGroups" % APP_ID)
+                  if st != 200:
+                      print("HTTP %s" % st)
+                      print(errors_text(js))
+                      return
+                  for d in datalist(js):
+                      a = d.get("attributes") or {}
+                      gid = d.get("id")
+                      st2, js2, _ = api("GET", "/v1/betaGroups/%s/builds?limit=20" % gid)
+                      nos = []
+                      if st2 == 200:
+                          for x in datalist(js2):
+                              nos.append(str((x.get("attributes") or {}).get("version")))
+                      print("  grup '%s': dahili=%s publicLink=%s otomatikDagitim=%s | gruptaki yapilar: %s" % (
+                          a.get("name"), a.get("isInternalGroup"), a.get("publicLinkEnabled"), a.get("hasAccessToAllBuilds"), ",".join(nos) or "yok"))
+              safe(s_groups)
+
+              if target is None:
+                  print("")
+                  print("HATA: hedef build bulunamadi (RK_BUILD_NO=%s)." % (WANT_BUILD or "son gecerli"))
+                  return 0
+
+              section("Hedef build: yapi %s" % target["no"])
+
+              def s_target():
+                  st, js, _ = api("GET", "/v1/builds/%s/betaBuildLocalizations" % target["id"])
+                  if st == 200:
+                      for d in datalist(js):
+                          a = d.get("attributes") or {}
+                          print("  What to Test (%s): %d karakter" % (a.get("locale"), len(a.get("whatsNew") or "")))
+                      if not datalist(js):
+                          print("  What to Test yok")
+                  else:
+                      print("  betaBuildLocalizations HTTP %s" % st)
+                      print(errors_text(js))
+                  st, js, _ = api("GET", "/v1/builds/%s/betaAppReviewSubmission" % target["id"])
+                  if st == 200 and isinstance(js, dict) and isinstance(js.get("data"), dict):
+                      print("  mevcut inceleme gonderimi: %s" % (js["data"].get("attributes") or {}).get("betaReviewState"))
+                  else:
+                      print("  mevcut inceleme gonderimi yok (HTTP %s)" % st)
+              safe(s_target)
+
+              if not SUBMIT:
+                  print("")
+                  print("SUBMIT_REVIEW=no: gonderim yapilmadi (yalniz tani).")
+                  return 0
+
+              section("Beta App Review'a gonderim (POST /v1/betaAppReviewSubmissions)")
+              body = {"data": {"type": "betaAppReviewSubmissions", "relationships": {"build": {"data": {"type": "builds", "id": target["id"]}}}}}
+              st, js, hdrs = api("POST", "/v1/betaAppReviewSubmissions", body)
+              print("HTTP %s" % st)
+              if st in (200, 201):
+                  print("  durum: %s" % (attrs(js).get("betaReviewState")))
+                  print("DURUM: INCELEME GONDERILDI (yapi %s)" % target["no"])
+              else:
+                  print(errors_text(js))
+                  if hdrs:
+                      print("  Apple yanit basliklari (destek icin):")
+                      for line in hdrs.splitlines():
+                          print("    " + line)
+                  print("DURUM: INCELEME GONDERILEMEDI (HTTP %s)" % st)
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          RKPY
+          python3 -m py_compile "$CM_BUILD_DIR/asc_diag.py" || { echo "HATA: arac derlenemedi"; exit 1; }
+          python3 "$CM_BUILD_DIR/asc_diag.py"
