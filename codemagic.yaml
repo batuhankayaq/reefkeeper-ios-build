@@ -1,4 +1,5 @@
 # Reef Keeper - iOS derleme ayari (Codemagic). Dosya adi tam olarak codemagic.yaml olmali, deponun en ustunde durur.
+# Surum v7 (30.12.2026): oyun kullanicinin kendi Apple hesabina (Team X823ZVSKU3) tasindi: anahtar adi pengoops (hesap geneli anahtar, Pengoops oyununa dokunmaz), paket com.kayagame.resifakvaryum.
 # Surum v6c (19.12.2026 00:30): ios-adhoc duzeltmesi: indirilen provisioning profile Xcode'un YENI klasorunde (~/Library/Developer/Xcode/UserData/Provisioning Profiles) da aranir (eski MobileDevice klasoru de taranir). Ilk calistirmada 'provisioning profile bulunamadi (kod 6)' hatasi buydu. Diger is akislari DEGISMEDI.
 # Surum v6b (18.12.2026 00:37): iki yeni is akisi eklendi (ios-adhoc: TestFlight'siz iPhone linki; testflight-api: Apple API ile TestFlight tanisi). signing-check ve ios-testflight DEGISMEDI. v6b: kurulum sayfasina ve log ciktisina iPhone Developer Mode notu eklendi.
 # Surum v4 (17.12.2026 22:07): ios-testflight Xcode 26.6'ya sabitlendi (latest = Xcode 27.2'ye gecti, Unity 6.6 ile once 26.6 denenir), sure siniri 90 dk.
@@ -10,7 +11,7 @@
 #   Bu dosya o zip'i indirir, imzalar, .ipa yapar ve App Store Connect'e (TestFlight) yukler.
 #
 # KULLANICININ CODEMAGIC'TE GIRDIGI SEYLER (bu dosyada sifre / anahtar YOK)
-#   - Developer Portal anahtari, adi: reefkeeper   (Issuer ID, Key ID, .p8 dosyasi)
+#   - Developer Portal anahtari, adi: pengoops   (Issuer ID, Key ID, .p8 dosyasi)
 #   - Degisken grubu: rk_signing
 #       CERTIFICATE_PRIVATE_KEY = ssh-keygen ile uretilen ozel anahtar (Secure)
 #       PROJECT_ZIP_URL         = Google Drive'daki RKios.zip baglantisi (Secure)
@@ -31,12 +32,12 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 20
     integrations:
-      app_store_connect: reefkeeper
+      app_store_connect: pengoops
     environment:
       groups:
         - rk_signing
       vars:
-        BUNDLE_ID: com.agoyun.reefkeeper
+        BUNDLE_ID: com.kayagame.resifakvaryum
       xcode: latest
     scripts:
       - name: Imza dosyalarini al
@@ -74,13 +75,13 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 90
     integrations:
-      app_store_connect: reefkeeper
+      app_store_connect: pengoops
     environment:
       groups:
         - rk_signing
       vars:
-        BUNDLE_ID: com.agoyun.reefkeeper
-        TEAM_ID: KT8GH92KTU
+        BUNDLE_ID: com.kayagame.resifakvaryum
+        TEAM_ID: X823ZVSKU3
         XCODE_SCHEME: Unity-iPhone
       xcode: 26.6
     scripts:
@@ -376,13 +377,13 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 90
     integrations:
-      app_store_connect: reefkeeper
+      app_store_connect: pengoops
     environment:
       groups:
         - rk_signing
       vars:
-        BUNDLE_ID: com.agoyun.reefkeeper
-        TEAM_ID: KT8GH92KTU
+        BUNDLE_ID: com.kayagame.resifakvaryum
+        TEAM_ID: X823ZVSKU3
         XCODE_SCHEME: Unity-iPhone
         RK_LINK_OWNER: batuhankayaq
         RK_LINK_REPO: reefkeeper-ios-link
@@ -675,7 +676,7 @@ workflows:
           UPLOADS = os.environ.get("RK_UPLOAD_BASE", "https://uploads.github.com").rstrip("/")
           SITE = (os.environ.get("RK_SITE_BASE") or ("https://%s.github.io" % OWNER)).rstrip("/")
           BUILD_NO = os.environ.get("BUILD_NO", "").strip() or os.environ.get("PROJECT_BUILD_NUMBER", "").strip() or "0"
-          BUNDLE_ID = os.environ.get("BUNDLE_ID", "com.agoyun.reefkeeper").strip()
+          BUNDLE_ID = os.environ.get("BUNDLE_ID", "com.kayagame.resifakvaryum").strip()
 
           INDEX_TEMPLATE = r'''<!doctype html>
           <html lang="tr">
@@ -1298,12 +1299,12 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 20
     integrations:
-      app_store_connect: reefkeeper
+      app_store_connect: pengoops
     environment:
       groups:
         - rk_signing
       vars:
-        ASC_APP_ID: "6848757028"
+        ASC_APP_ID: "6854187534"
         SUBMIT_REVIEW: "yes"
       xcode: latest
     scripts:
@@ -1461,7 +1462,7 @@ workflows:
 
           def main():
               if not (ISSUER and KEYID and PRIV and APP_ID):
-                  print("HATA: App Store Connect anahtar bilgileri ya da ASC_APP_ID yok (entegrasyon 'reefkeeper' secili olmali).")
+                  print("HATA: App Store Connect anahtar bilgileri ya da ASC_APP_ID yok (entegrasyon 'pengoops' secili olmali).")
                   return 1
               try:
                   token()
