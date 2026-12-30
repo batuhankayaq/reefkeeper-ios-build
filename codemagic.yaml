@@ -1,4 +1,5 @@
 # Reef Keeper - iOS derleme ayari (Codemagic). Dosya adi tam olarak codemagic.yaml olmali, deponun en ustunde durur.
+# Surum v7b (30.12.2026 19:00): telefondaki uygulama adinin dil dosyasi (en.lproj) eksikse tamamlanir.
 # Surum v7 (30.12.2026): oyun kullanicinin kendi Apple hesabina (Team X823ZVSKU3) tasindi: anahtar adi pengoops (hesap geneli anahtar, Pengoops oyununa dokunmaz), paket com.kayagame.resifakvaryum.
 # Surum v6c (19.12.2026 00:30): ios-adhoc duzeltmesi: indirilen provisioning profile Xcode'un YENI klasorunde (~/Library/Developer/Xcode/UserData/Provisioning Profiles) da aranir (eski MobileDevice klasoru de taranir). Ilk calistirmada 'provisioning profile bulunamadi (kod 6)' hatasi buydu. Diger is akislari DEGISMEDI.
 # Surum v6b (18.12.2026 00:37): iki yeni is akisi eklendi (ios-adhoc: TestFlight'siz iPhone linki; testflight-api: Apple API ile TestFlight tanisi). signing-check ve ios-testflight DEGISMEDI. v6b: kurulum sayfasina ve log ciktisina iPhone Developer Mode notu eklendi.
@@ -207,6 +208,14 @@ workflows:
           echo "Info.plist: $PLIST"
           plutil -replace CFBundleVersion -string "$BUILD_NO" "$PLIST"
           plutil -p "$PLIST" | grep -E "CFBundle(Short)?Version|CFBundleIdentifier|CFBundleExecutable|ITSAppUses|NSUserTracking|GADApplicationIdentifier|MinimumOSVersion|UIRequired|CFBundleIconName" || true
+
+          echo "=== Dil dosyalari (telefondaki uygulama adi) ==="
+          if grep -q "tr.lproj/InfoPlist.strings" Unity-iPhone.xcodeproj/project.pbxproj && [ ! -f en.lproj/InfoPlist.strings ]; then
+            mkdir -p en.lproj
+            printf '%s\n' '"CFBundleDisplayName" = "Reef Aquarium";' '"NSUserTrackingUsageDescription" = "Used to show you personalized ads.";' > en.lproj/InfoPlist.strings
+            echo "en.lproj/InfoPlist.strings olusturuldu"
+          fi
+          for f in en.lproj/InfoPlist.strings tr.lproj/InfoPlist.strings; do [ -f "$f" ] && { echo "--- $f"; plutil -lint "$f"; }; done || true
 
           echo "=== Uygulama ikonu: App Store ikonunda alfa kanali olmamali ==="
           ICONSET=$(find "$PROJ_DIR" -type d -name "AppIcon.appiconset" -not -path "*/Pods/*" 2>/dev/null | head -n 1 || true)
@@ -1079,6 +1088,14 @@ workflows:
           echo "Info.plist: $PLIST"
           plutil -replace CFBundleVersion -string "$BUILD_NO" "$PLIST"
           plutil -p "$PLIST" | grep -E "CFBundle(Short)?Version|CFBundleIdentifier|CFBundleExecutable|ITSAppUses|NSUserTracking|GADApplicationIdentifier|MinimumOSVersion|UIRequired|CFBundleIconName" || true
+
+          echo "=== Dil dosyalari (telefondaki uygulama adi) ==="
+          if grep -q "tr.lproj/InfoPlist.strings" Unity-iPhone.xcodeproj/project.pbxproj && [ ! -f en.lproj/InfoPlist.strings ]; then
+            mkdir -p en.lproj
+            printf '%s\n' '"CFBundleDisplayName" = "Reef Aquarium";' '"NSUserTrackingUsageDescription" = "Used to show you personalized ads.";' > en.lproj/InfoPlist.strings
+            echo "en.lproj/InfoPlist.strings olusturuldu"
+          fi
+          for f in en.lproj/InfoPlist.strings tr.lproj/InfoPlist.strings; do [ -f "$f" ] && { echo "--- $f"; plutil -lint "$f"; }; done || true
 
           echo "=== Uygulama ikonu: App Store ikonunda alfa kanali olmamali ==="
           ICONSET=$(find "$PROJ_DIR" -type d -name "AppIcon.appiconset" -not -path "*/Pods/*" 2>/dev/null | head -n 1 || true)
